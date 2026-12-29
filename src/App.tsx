@@ -1,0 +1,284 @@
+import { useEffect, useState } from "react";
+import { api, defaultConfig, PairingRequiredError, type Job, type PoseFrame, type ProcessConfig, type Rally, type Track, type VideoMetadata } from "./types";
+import VideoStage from "./VideoStage";
+
+type View = "library" | "studio";
+type PairState = { needed: boolean; code: string; error: string; busy: boolean };
+
+function formatTime(seconds: number) {
+  const mins = Math.floor(seconds / 60);
+  const secs = (seconds % 60).toFixed(1).padStart(4, "0");
+  return `${mins}:${secs}`;
+}
+
+function ConfigFields({ config, onChange, poseOnly = false }: { config: ProcessConfig; onChange: (config: ProcessConfig) => void; poseOnly?: boolean }) {
+  const number = (key: keyof ProcessConfig, label: string, step: number, min: number, max: number) => <label key={key}><span>{label}</span><input type="number" value={config[key] as number} step={step} min={min} max={max} onChange={(event) => onChange({ ...config, [key]: Number(event.target.value) })} /></label>;
+  return <div className="config-grid">
+    {number("pose_fps", "Pose sample rate (fps)", 1, 2, 30)}
+    {!poseOnly && number("lightweight_fps", "Tracking sample rate (fps)", 1, 2, 15)}
+    {number("pre_rally_buffer", "Pre-rally pose buffer (s)", 0.25, 0, 10)}
+    {number("post_rally_buffer", "Post-rally pose buffer (s)", 0.25, 0, 10)}
+    {!poseOnly && number("person_confidence", "Person detection threshold", 0.05, 0.05, 0.9)}
+    {number("keypoint_confidence", "Joint confidence threshold", 0.05, 0.05, 0.9)}
+    <label><span>Processing device</span><select value={config.device} onChange={(event) => onChange({ ...config, device: event.target.value })}><option value="auto">Automatic (GPU if available)</option><option value="cpu">CPU</option><option value="cuda">CUDA GPU</option></select></label>
+  </div>;
+}
+
+export default function App() {
+  const [view, setView] = useState<View>("library");
+  const [videos, setVideos] = useState<VideoMetadata[]>([]);
+  const [video, setVideo] = useState<VideoMetadata | null>(null);
+  const [job, setJob] = useState<Job | null>(null);
+  const [rallies, setRallies] = useState<Rally[]>([]);
+  const [tracks, setTracks] = useState<Track[]>([]);
+  const [poseCache, setPoseCache] = useState<Record<string, PoseFrame[]>>({});
+  const [visiblePlayers, setVisiblePlayers] = useState<number[]>([]);
+  const [activeRally, setActiveRally] = useState<Rally | null>(null);
+  const [selectedRally, setSelectedRally] = useState(0);
+  const [rallyEdit, setRallyEdit] = useState({ start: 0, end: 0 });
+  const [summary, setSummary] = useState<Awaited<ReturnType<typeof api.summary>> | null>(null);
+  const [config, setConfig] = useState<ProcessConfig>(defaultConfig);
+  const [busy, setBusy] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [pair, setPair] = useState<PairState>({ needed: false, code: "", error: "", busy: false });
+  const [engineOnline, setEngineOnline] = useState<boolean | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [editingSettings, setEditingSettings] = useState(false);
+
+  const showError = (error: unknown) => {
+    if (error instanceof PairingRequiredError) {
+      setPair((value) => ({ ...value, needed: true }));
+      setNotice("Enter the pairing code printed by your local engine.");
+    } else setNotice(error instanceof Error ? error.message : String(error));
+  };
+
+  const refreshVideos = async () => {
+    try {
+      const result = await api.videos();
+      setVideos(result.videos);
+      setPair((value) => ({ ...value, needed: false }));
+      setEngineOnline(true);
+    } catch (error) {
+      setEngineOnline(false);
+      showError(error);
+    }
+  };
+
+  useEffect(() => { refreshVideos(); }, []);
+  useEffect(() => { api.health().then(() => setEngineOnline(true)).catch(() => setEngineOnline(false)); }, []);
+  useEffect(() => {
+    const rally = rallies[selectedRally];
+    if (rally) setRallyEdit({ start: rally.start_ts, end: rally.end_ts });
+  }, [selectedRally, rallies.find((rally) => rally.index === selectedRally)?.id]);
+
+  const loadOutputs = async (jobId: string) => {
+    try {
+      const [trackResult, summaryResult] = await Promise.all([api.tracks(jobId), api.summary(jobId)]);
+      setTracks(trackResult.tracks);
+      setSummary(summaryResult);
+      setVisiblePlayers([...new Set(trackResult.tracks.map((track) => track.playerId))].sort((a, b) => a - b));
+    } catch (error) { showError(error); }
+  };
+
+  const selectVideo = async (id: string, viewAfter = "studio" as View) => {
+    try {
+      const result = await api.video(id);
+      setVideo(result.video);
+      setJob(result.job);
+      setRallies([]);
+      setTracks([]);
+      setPoseCache({});
+      setActiveRally(null);
+      setSelectedRally(0);
+      setView(viewAfter);
+      if (result.job) {
+        setConfig({ ...defaultConfig, ...JSON.parse(result.job.config_json) });
+        const details = await api.job(result.job.id);
+        setRallies(details.rallies);
+        if (details.job.status === "completed") await loadOutputs(details.job.id);
+      }
+    } catch (error) { showError(error); }
+  };
+
+  const upload = async (file: File) => {
+    if (!/\.(mp4|mov)$/i.test(file.name)) {
+      setNotice("Choose an MP4 or MOV video.");
+      return;
+    }
+    setUploading(true);
+    setNotice("Copying footage into local storage and reading FFmpeg metadata…");
+    try {
+      const result = await api.upload(file);
+      await refreshVideos();
+      await selectVideo(result.video.id);
+      setNotice("Video imported. Review the metadata, then start local processing.");
+    } catch (error) { showError(error); }
+    finally { setUploading(false); }
+  };
+
+  const start = async (reprocess = false) => {
+    if (!video || !job && reprocess) return;
+    setBusy(true);
+    setNotice("");
+    try {
+      if (reprocess && job) await api.reprocess(job.id, config);
+      else if (video) {
+        const result = await api.start(video.id, config);
+        setJob(result.job);
+      }
+      setPoseCache({});
+      setEditingSettings(false);
+      await refreshVideos();
+    } catch (error) { showError(error); }
+    finally { setBusy(false); }
+  };
+
+  useEffect(() => {
+    if (!job || !["queued", "running"].includes(job.status)) return;
+    let disposed = false;
+    const poll = async () => {
+      try {
+        const result = await api.job(job.id);
+        if (disposed) return;
+        setJob(result.job);
+        setRallies(result.rallies);
+        if (result.job.status === "completed") {
+          await loadOutputs(result.job.id);
+          await refreshVideos();
+        }
+        if (result.job.status === "failed") setNotice(result.job.error || "Processing failed");
+      } catch (error) { if (!disposed) showError(error); }
+    };
+    const interval = window.setInterval(poll, 900);
+    poll();
+    return () => { disposed = true; window.clearInterval(interval); };
+  }, [job?.id, job?.status]);
+
+  useEffect(() => {
+    if (!job || !activeRally || poseCache[activeRally.id]) return;
+    let cancelled = false;
+    api.poses(job.id, activeRally.id).then((result) => {
+      if (!cancelled) setPoseCache((cache) => ({ ...cache, [activeRally.id]: result.frames }));
+    }).catch((error) => { if (!cancelled) showError(error); });
+    return () => { cancelled = true; };
+  }, [job?.id, activeRally?.id]);
+
+  const cancel = async () => {
+    if (!job) return;
+    try { setJob((await api.cancel(job.id)).job); setNotice("Cancellation requested. Completed checkpoints are retained."); }
+    catch (error) { showError(error); }
+  };
+  const resume = async () => {
+    if (!job) return;
+    try { setJob((await api.resume(job.id)).job); setNotice("Resuming from saved checkpoints…"); }
+    catch (error) { showError(error); }
+  };
+  const pairEngine = async () => {
+    setPair((value) => ({ ...value, busy: true, error: "" }));
+    try {
+      const result = await api.pair(pair.code);
+      api.setToken(result.token);
+      setPair((value) => ({ ...value, needed: false, code: "" }));
+      await refreshVideos();
+    } catch (error) {
+      setPair((value) => ({ ...value, error: error instanceof Error ? error.message : String(error) }));
+    } finally { setPair((value) => ({ ...value, busy: false })); }
+  };
+
+  const saveRally = async (confirmOnly = false) => {
+    if (!job) return;
+    const rally = rallies[selectedRally];
+    if (!rally) return;
+    setBusy(true);
+    try {
+      const result = await api.updateRally(job.id, rally.id, confirmOnly ? { confirm: true } : { start_ts: rallyEdit.start, end_ts: rallyEdit.end });
+      setJob(result.job);
+      setRallies((current) => current.map((item) => item.id === rally.id ? result.rally : item));
+      setPoseCache({});
+      setNotice(confirmOnly ? "Rally boundaries marked as reviewed." : "Boundaries saved. Only the affected pose interval will be refreshed.");
+    } catch (error) { showError(error); }
+    finally { setBusy(false); }
+  };
+
+  if (view === "studio" && video && job) {
+    const activePoses = activeRally ? poseCache[activeRally.id] || [] : [];
+    const completed = job.status === "completed";
+    const selected = rallies[selectedRally];
+    return <div className="app studio-app">
+      <header className="topbar">
+        <button className="brand" onClick={() => { setView("library"); refreshVideos(); }}><span className="brand-mark">S</span><span>ShuttleStance</span></button>
+        <div className="studio-breadcrumb"><span>Library</span><span>/</span><b>{video.original_name}</b></div>
+        <div className="engine-status"><span className={`status-dot ${engineOnline ? "online" : ""}`} />{engineOnline ? "Local engine" : "Engine offline"}</div>
+      </header>
+      <main className="studio-main">
+        <div className="studio-heading">
+          <div><div className="eyebrow">LOCAL ANALYSIS</div><h1>{video.original_name}</h1><p>{video.width}×{video.height} · {video.codec.toUpperCase()} · {video.duration < 60 ? `${video.duration.toFixed(2)} seconds` : formatTime(video.duration)}</p></div>
+          <div className="heading-actions">
+            {["running", "queued"].includes(job.status) && <button className="button secondary" onClick={cancel}>Cancel</button>}
+            {(job.status === "failed" || job.status === "cancelled") && <button className="button secondary" onClick={resume}>Resume checkpoints</button>}
+            {completed && <button className="button secondary" onClick={() => start(true)} disabled={busy}>Reprocess pose</button>}
+            {(!job || job.status === "failed" || job.status === "cancelled") && <button className="button primary" onClick={() => start()} disabled={busy}>Start processing</button>}
+          </div>
+        </div>
+        {notice && <div className={`notice ${job.status === "failed" ? "error" : ""}`}><span>ℹ</span>{notice}<button onClick={() => setNotice("")} aria-label="Dismiss">×</button></div>}
+        {job.status !== "completed" && <div className="progress-panel panel">
+          <div className="progress-heading"><div><b>{job.stage === "queued" ? "Queued locally" : job.stage.replaceAll("_", " ")}</b><span>{job.message}</span></div><strong>{Math.round(job.progress * 100)}%</strong></div>
+          <div className="progress-track"><span style={{ width: `${job.progress * 100}%` }} /></div>
+          {job.error && <pre className="error-details">{job.error}</pre>}
+          <p className="small muted">Models and footage are processed on this computer. No video is uploaded to Neon or cloud object storage.</p>
+        </div>}
+        <div className="analysis-layout">
+          <VideoStage video={video} job={job} rallies={rallies} tracks={tracks} poses={activePoses} visiblePlayers={visiblePlayers} onVisiblePlayers={setVisiblePlayers} onActiveRally={setActiveRally} onTime={() => undefined} />
+          <aside className="analysis-sidebar">
+            <section className="panel">
+              <div className="panel-title"><div><div className="eyebrow">RALLY CANDIDATES</div><h3>{rallies.length || "—"}</h3></div><span className="subtle-badge">Review required</span></div>
+              <p className="small muted">Activity-based intervals, not shuttle/contact detection. Correct or confirm boundaries before relying on them.</p>
+              <div className="rally-list">
+                {rallies.map((rally) => <button key={rally.id} className={`rally-card ${selectedRally === rally.index ? "selected" : ""}`} onClick={() => setSelectedRally(rally.index)}>
+                  <span className="rally-number">{String(rally.index + 1).padStart(2, "0")}</span>
+                  <span><b>{rally.start_ts.toFixed(2)}–{rally.end_ts.toFixed(2)}s</b><small>{(rally.end_ts - rally.start_ts).toFixed(1)}s · {rally.review_status || "candidate"} · pose {rally.pose_status}</small></span>
+                  <span className="confidence-mini"><i style={{ width: `${rally.confidence * 100}%` }} /></span>
+                </button>)}
+                {!rallies.length && <p className="small muted">{job.status === "completed" ? "No candidate intervals stored." : "Candidates will appear after full-video tracking."}</p>}
+              </div>
+              {selected && completed && <div className="rally-editor">
+                <div className="eyebrow">BOUNDARY REVIEW</div>
+                <label>Start (seconds)<input aria-label="Rally start seconds" type="number" min={0} max={video.duration} step={0.033} value={rallyEdit.start} onChange={(event) => setRallyEdit({ ...rallyEdit, start: Number(event.target.value) })} /></label>
+                <label>End (seconds)<input aria-label="Rally end seconds" type="number" min={0} max={video.duration} step={0.033} value={rallyEdit.end} onChange={(event) => setRallyEdit({ ...rallyEdit, end: Number(event.target.value) })} /></label>
+                <div className="rally-editor-actions"><button className="button secondary" onClick={() => saveRally(true)} disabled={busy}>Confirm as reviewed</button><button className="button primary" onClick={() => saveRally()} disabled={busy}>Save & refresh pose</button></div>
+                {selected.original_start_ts != null && <p className="small muted">Original detection: {selected.original_start_ts.toFixed(2)}–{selected.original_end_ts?.toFixed(2)}s</p>}
+              </div>}
+            </section>
+            <section className="panel processing-panel">
+              <div className="panel-title"><div><div className="eyebrow">PROCESSING</div><h3>Run settings</h3></div><span className={`run-state ${job.status}`}>{job.status}</span></div>
+              {!completed && !["running", "queued"].includes(job.status) && <ConfigFields config={config} onChange={(value) => { setConfig(value); setNotice("Settings saved for the next processing run."); }} />}
+              {completed && !editingSettings && <div className="completed-settings"><p>Pose {JSON.parse(job.config_json).pose_fps} fps · tracking {JSON.parse(job.config_json).lightweight_fps} fps</p><p>Buffers +{JSON.parse(job.config_json).pre_rally_buffer}s / +{JSON.parse(job.config_json).post_rally_buffer}s</p><button className="text-button" onClick={() => { setConfig({ ...defaultConfig, ...JSON.parse(job.config_json) }); setEditingSettings(true); }}>Change pose settings</button></div>}
+              {completed && editingSettings && <><ConfigFields config={config} onChange={setConfig} poseOnly /><div className="settings-actions"><button className="button secondary" onClick={() => setEditingSettings(false)}>Cancel</button><button className="button primary" onClick={() => start(true)} disabled={busy}>Apply & reprocess</button></div></>}
+              <div className="run-details"><span>Model</span><b>{job.model_name || "YOLOv8n + YOLOv8n-pose"}</b><span>Device</span><b>{job.device || "Selected at runtime"}</b><span>Pipeline</span><b>{job.pipeline_version || "1.0.0"}</b><span>Attempt</span><b>{job.attempt}</b></div>
+            </section>
+            {summary?.pose && <section className="panel"><div className="eyebrow">POSE COVERAGE</div><div className="coverage-grid"><div><b>{summary.pose.rallies.reduce((sum, rally) => sum + rally.frames, 0)}</b><span>player frames</span></div><div><b>{Math.round((summary.pose.rallies.reduce((sum, rally) => sum + rally.measured_fraction, 0) / Math.max(summary.pose.rallies.length, 1)) * 100)}%</b><span>mean measured</span></div><div><b>{Math.round((summary.pose.rallies.reduce((sum, rally) => sum + rally.missing_fraction, 0) / Math.max(summary.pose.rallies.length, 1)) * 100)}%</b><span>mean missing</span></div></div><p className="small muted">Missing display coordinates are null; raw model values and states remain in the local checkpoint.</p></section>}
+            <details className="panel metadata-panel"><summary>Video & run metadata</summary><dl><div><dt>Video ID</dt><dd>{video.id}</dd></div><div><dt>SHA-256</dt><dd className="hash">{video.sha256}</dd></div><div><dt>Frame rate</dt><dd>{video.r_frame_rate} avg {video.average_fps.toFixed(3)}</dd></div><div><dt>Pixel format</dt><dd>{video.pixel_format}</dd></div><div><dt>Frames</dt><dd>{video.frame_count ?? "Not reported"}</dd></div><div><dt>Job ID</dt><dd>{job.id}</dd></div><div><dt>Model hash</dt><dd className="hash">{job.model_sha256 || "Pending"}</dd></div></dl></details>
+          </aside>
+        </div>
+      </main>
+    </div>;
+  }
+
+  return <div className="app">
+    <header className="topbar"><button className="brand" onClick={() => setView("library")}><span className="brand-mark">S</span><span>ShuttleStance</span></button><div className="topbar-right"><span className="local-badge">LOCAL-FIRST</span><div className="engine-status"><span className={`status-dot ${engineOnline ? "online" : ""}`} />{engineOnline ? "Local engine connected" : "Checking engine"}</div></div></header>
+    <main className="library-main">
+      <section className="library-hero"><div><div className="eyebrow">BADMINTON VIDEO ANALYSIS · MILESTONE 1</div><h1>Your footage.<br /><em>On your computer.</em></h1><p>Import a match, track both players and inspect timestamped 2D pose sequences — without sending your video to the cloud.</p></div><div className="hero-privacy"><span>◉</span><div><b>Local processing</b><p>Original footage, tracks and poses stay on your device.</p></div></div></section>
+      {notice && <div className="notice"><span>ℹ</span>{notice}<button onClick={() => setNotice("")} aria-label="Dismiss">×</button></div>}
+      {pair.needed && <section className="panel pairing-panel"><div><div className="eyebrow">BROWSER PAIRING</div><h2>Connect to your local engine</h2><p>Start the engine with <code>npm run engine</code>, then enter the pairing code shown in its terminal.</p></div><div className="pairing-form"><input aria-label="Pairing code" placeholder="PAIRING CODE" value={pair.code} onChange={(event) => setPair({ ...pair, code: event.target.value })} onKeyDown={(event) => { if (event.key === "Enter") pairEngine(); }} /><button className="button primary" onClick={pairEngine} disabled={pair.busy}>{pair.busy ? "Pairing…" : "Pair"}</button>{pair.error && <span className="field-error">{pair.error}</span>}</div></section>}
+      <section className={`import-zone ${dragging ? "dragging" : ""}`} onDragOver={(event) => { event.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)} onDrop={(event) => { event.preventDefault(); setDragging(false); const file = event.dataTransfer.files[0]; if (file) upload(file); }} onClick={() => document.getElementById("file-input")?.click()} role="button" tabIndex={0} onKeyDown={(event) => { if (event.key === "Enter") document.getElementById("file-input")?.click(); }}>
+        <input id="file-input" type="file" accept=".mp4,.mov,video/mp4,video/quicktime" onChange={(event) => { const file = event.target.files?.[0]; if (file) upload(file); event.target.value = ""; }} hidden />
+        <div className="upload-symbol">{uploading ? <span className="spinner" /> : "↑"}</div><h2>{uploading ? "Importing footage…" : "Import a match video"}</h2><p>Drop an MP4 or MOV file here, or <b>browse your device</b></p><span>Original footage is copied locally and never modified</span>
+      </section>
+      <section className="library-matches"><div className="section-heading"><div><div className="eyebrow">YOUR LIBRARY</div><h2>Imported matches</h2></div><span>{videos.length} {videos.length === 1 ? "video" : "videos"}</span></div>
+        {videos.length ? <div className="video-list">{videos.map((item) => <button key={item.id} className="video-row" onClick={() => selectVideo(item.id)}><div className="video-thumb"><span>▶</span><small>{item.codec.toUpperCase()}</small></div><div className="video-row-info"><b>{item.original_name}</b><span>{item.width}×{item.height} · {formatTime(item.duration)} · {new Date(item.created_at * 1000).toLocaleDateString()}</span></div><span className={`video-state ${item.latest_status || "imported"}`}>{item.latest_status === "completed" ? "Analyzed" : item.latest_status || "Ready"}</span><span className="open-arrow">→</span></button>)}</div> : <div className="empty-library"><div className="court-lines"><i /><i /><i /></div><h3>No local matches yet</h3><p>Your imported videos and completed analyses will appear here.</p></div>}
+      </section>
+      <section className="principles"><div><b>01</b><span><strong>Detect & track</strong>YOLO person detection with ByteTrack across the full video.</span></div><div><b>02</b><span><strong>Estimate pose</strong>17 COCO joints with confidence and measured/interpolated states.</span></div><div><b>03</b><span><strong>Inspect honestly</strong>Candidate rally boundaries are review items, not ground truth.</span></div></section>
+    </main>
+  </div>;
+}
