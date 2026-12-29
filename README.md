@@ -1,0 +1,96 @@
+# ShuttleStance
+
+Local-first badminton video ingestion, player tracking, timestamped 2D pose estimation and rally-boundary review. The hosted frontend is optional; footage, models and detailed analysis run and remain on the user's computer.
+
+## Quick start
+
+Prerequisites: Python 3.11+, Node.js 20+, and FFmpeg/FFprobe on `PATH`.
+
+```bash
+npm install
+python3 -m venv .venv
+source .venv/bin/activate
+
+# CPU PyTorch. For CUDA, install a compatible PyTorch CUDA build instead.
+pip install 'torch>=2.2,<2.10' 'torchvision>=0.17,<0.25' --index-url https://download.pytorch.org/whl/cpu
+pip install -r engine/requirements.txt
+```
+
+Open two terminals. In the first:
+
+```bash
+source .venv/bin/activate
+npm run engine
+```
+
+The engine prints a browser pairing code and listens only on `127.0.0.1:8765`. In the second:
+
+```bash
+npm run dev
+```
+
+Open `http://localhost:3000`, choose an MP4 or MOV file, review its metadata, and select **Start processing**. The local development proxy authenticates browser requests to the engine.
+
+Default storage is `~/.shuttlestance`. Existing `~/.rallyscope` installations are read without moving or deleting analysis. Override storage with `SHUTTLESTANCE_DATA_DIR`. The first run downloads YOLO weights; subsequent runs can work offline.
+
+## Netlify + GitHub deployment
+
+The repository includes `netlify.toml`, with `VITE_ENGINE_URL=http://127.0.0.1:8765` for the hosted frontend.
+
+1. Create a Netlify site from the GitHub repository and accept the detected `npm run build` / `dist` settings.
+2. After Netlify assigns your site URL, allow that exact origin on the local engine. For example, on macOS/Linux:
+
+   ```bash
+   export SHUTTLESTANCE_ALLOWED_ORIGINS="https://your-site.netlify.app,http://localhost:3000"
+   npm run engine
+   ```
+
+   On PowerShell:
+
+   ```powershell
+   $env:SHUTTLESTANCE_ALLOWED_ORIGINS="https://your-site.netlify.app,http://localhost:3000"
+   npm run engine
+   ```
+
+3. Open the Netlify site and enter the pairing code printed by the engine. The browser exchanges it for an engine token and uses short-lived tickets for video playback.
+
+Only the static frontend is public. Do not expose the engine port publicly. Each user processes on their own computer; the developer's machine does not need to remain online.
+
+## Implemented functionality
+
+- **Ingestion:** MP4/MOV, FFprobe metadata, SHA-256 content identity, persistent video/job/rally IDs, preserved originals and original presentation timestamps.
+- **Player tracking:** YOLOv8n person detection with ByteTrack over the full video. A separate trajectory/size consistency layer stabilises singles player slots. Raw detections, including courtside people, remain available.
+- **2D pose:** YOLOv8n-pose in buffered candidate intervals; 17 COCO joints, normalised coordinates, detection/joint confidence, missing values, bounded interpolation and temporal median filtering. Raw and display values are separate.
+- **Rally review:** motion/activity candidates with configurable buffers. Users can confirm or correct boundaries. Corrections preserve original detector values and invalidate only the affected pose checkpoint.
+- **Playback:** play/pause, seek/scrub, approximate frame stepping, player boxes, skeleton overlays, player visibility and joint inspection.
+- **Reliability:** progress, cancellation, resume, per-rally checkpoints, pose-only reprocessing, CPU fallback, automatic CUDA selection when supported, and model/pipeline hashes.
+
+Rally candidates are not serve, contact, fault or shuttle detections. Confidence describes activity separation, not correctness. No shot classification, tactical analysis, professional comparison, court calibration, 3D reconstruction, AI coaching or cloud synchronisation is claimed.
+
+## Storage and data schemas
+
+- `~/.shuttlestance/shuttlestance.sqlite3` (or the legacy `rallyscope.sqlite3`): videos, jobs, configurations and rally metadata.
+- `videos/<persistent-id>/original.*`: untouched source footage.
+- `videos/<id>/frame_timestamps.npy`: FFprobe presentation timestamps.
+- `jobs/<job-id>/lightweight.npz`: compressed raw tracks, stabilised player boxes, motion and speed samples.
+- `jobs/<job-id>/pose_<rally-id>.npz`: compressed pose sequences with `timestamps`, `player_ids`, `detection_conf`, `boxes`, `raw_keypoints`, `keypoints`, `states` and `keypoint_names`.
+
+Pose arrays are `(player-sample, 17, 3)` with normalised x/y and confidence. Missing display coordinates are NaN (JSON `null`). States are `0` measured, `1` interpolated, `2` temporally filtered and `255` missing. Raw values are never overwritten.
+
+Paths are relative to the local data root and are not portable cloud URLs. Use the application's deletion workflow to remove footage and associated metadata together.
+
+## Validation
+
+```bash
+pip install -r engine/requirements-dev.txt
+npm test
+npm run build
+```
+
+The real-footage test used the 14.2-second, 1280×720 H.264 `demo.mp4` from [`yo-WASSUP/Good-Badminton`](https://github.com/yo-WASSUP/Good-Badminton/tree/main/videos), an Apache-2.0 repository. Footage is not bundled. Repository licensing does not necessarily grant rights to the underlying broadcast; it is used only for local validation.
+
+See `download/validation-report.md` for measured results and limitations.
+
+## Dependencies and licences
+
+Ultralytics YOLOv8 / YOLOv8n-Pose 8.3.239 and ByteTrack are distributed under AGPL-3.0; review obligations at https://github.com/ultralytics/ultralytics/blob/main/LICENSE before distribution or network deployment. PyTorch, OpenCV, NumPy, SciPy, FastAPI, Uvicorn, React, TypeScript and Vite retain their respective licences.
