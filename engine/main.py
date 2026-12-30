@@ -25,6 +25,7 @@ from .media import ingest_upload, probe_video, read_upload
 from .movement import movement_report
 from .paths import data_root as resolve_data_root
 from .pipeline import Pipeline
+from .shuttle import SHUTTLE_METHOD
 from .store import Store
 
 
@@ -40,6 +41,7 @@ class ProcessConfig(BaseModel):
     rally_merge_gap: float = Field(default=1.00, ge=0.0, le=10.0)
     device: str = Field(default="auto", pattern="^(auto|cpu|cuda|gpu|0)$")
     expected_players: int = Field(default=2, ge=1, le=4)
+    shuttle_tracking: bool = True
 
 
 class PairRequest(BaseModel):
@@ -353,7 +355,8 @@ def create_app() -> FastAPI:
         original_end = rally["original_end_ts"] if rally["original_end_ts"] is not None else rally["end_ts"]
         store.execute(
             """UPDATE rallies SET start_ts=?,end_ts=?,pose_start_ts=?,pose_end_ts=?,
-               review_status='corrected',original_start_ts=?,original_end_ts=?,pose_status='pending' WHERE id=?""",
+               review_status='corrected',original_start_ts=?,original_end_ts=?,pose_status='pending',
+               shuttle_status='pending' WHERE id=?""",
             (
                 start, end, max(0.0, start - config["pre_rally_buffer"]),
                 min(video["duration"], end + config["post_rally_buffer"]),
@@ -541,6 +544,40 @@ def create_app() -> FastAPI:
         store.delete_calibration(video_id)
         (data_root / "videos" / video_id / "calibration.json").unlink(missing_ok=True)
         return {"deleted": video_id}
+
+    def public_shuttle(job_id: str) -> dict:
+        rallies = []
+        for rally in store.rallies(job_id):
+            path = data_root / "jobs" / job_id / f"shuttle_{rally['id']}.json"
+            if path.exists():
+                report = json.loads(path.read_text())
+            else:
+                report = {"rally_id": rally["id"], "index": rally["index"], "flights": [], "contacts": [],
+                          "discarded_short": 0, "discarded_near_body": 0, "method": None}
+            report["status"] = rally["shuttle_status"]
+            rallies.append(report)
+        return {"rallies": rallies, "method": SHUTTLE_METHOD}
+
+    @app.get("/api/jobs/{job_id}/shuttle")
+    def get_shuttle(job_id: str, authorization: str | None = Header(default=None)):
+        authenticate(authorization)
+        job = require_job(job_id)
+        if job["status"] != "completed":
+            raise HTTPException(status_code=409, detail="Shuttle flights are available once analysis has completed")
+        return public_shuttle(job_id)
+
+    @app.post("/api/jobs/{job_id}/shuttle", status_code=202)
+    def track_shuttle(job_id: str, authorization: str | None = Header(default=None)):
+        authenticate(authorization)
+        job = require_job(job_id)
+        if job["status"] in {"running", "queued"}:
+            raise HTTPException(status_code=409, detail="Wait for the active job before tracking the shuttle")
+        if not (data_root / "jobs" / job_id / "lightweight.npz").exists():
+            raise HTTPException(status_code=409, detail="Tracking checkpoints are unavailable for this job")
+        store.execute("UPDATE rallies SET shuttle_status='pending' WHERE job_id=?", (job_id,))
+        store.update_job(job_id, status="queued", stage="shuttle", error=None, message="Queued: tracking the shuttle",
+                         completed_at=None)
+        return {"job": store.job(job_id)}
 
     def require_export(export_id: str) -> dict:
         record = store.export(export_id)
