@@ -191,7 +191,8 @@ class Store:
             result.append(item)
         return result
 
-    def create_export(self, export_id: str, job_id: str, video_id: str, mode: str, quality: str) -> dict[str, Any]:
+    def create_export(self, export_id: str, job_id: str, video_id: str, mode: str, quality: str,
+                      rally_ids: list[str]) -> dict[str, Any]:
         now = time.time()
         self.execute(
             """INSERT INTO exports(id,job_id,video_id,status,mode,quality,rally_ids_json,progress,

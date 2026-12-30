@@ -46,7 +46,7 @@ def test_homography_recovers_a_known_camera_mapping():
 
 def test_calibration_reports_residuals_and_rejects_bad_input():
     from engine.court import CalibrationError, REFERENCE_POINTS, fit_homography
-    refs = ["back_left_a", "back_right_a", "back_right_b", "back_left_b", "short_left_a", "short_right_a"]
+    refs = ["back_left_a", "back_right_a", "back_left_b", "back_right_b", "short_left_a", "short_right_a"]
     points = [{"ref": ref, "x": float(to_image(REFERENCE_POINTS[ref])[0]), "y": float(to_image(REFERENCE_POINTS[ref])[1])}
               for ref in refs]
     points[4]["x"] += 0.02  # a 2 % of frame-width click error on one point
