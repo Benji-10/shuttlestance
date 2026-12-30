@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from . import DEFAULT_CONFIG, KEYPOINT_NAMES, MODEL_NAME, PIPELINE_VERSION, __version__
+from .export import ExportRunner
 from .media import ingest_upload, probe_video, read_upload
 from .paths import data_root as resolve_data_root
 from .pipeline import Pipeline
@@ -47,6 +48,13 @@ class RallyUpdate(BaseModel):
     start_ts: float | None = Field(default=None, ge=0)
     end_ts: float | None = Field(default=None, ge=0)
     confirm: bool = False
+    included: bool | None = None
+
+
+class ExportRequest(BaseModel):
+    mode: str = Field(default="merged", pattern="^(merged|individual)$")
+    quality: str = Field(default="accurate", pattern="^(accurate|fast)$")
+    rally_ids: list[str] | None = None
 
 
 def create_app() -> FastAPI:
@@ -70,8 +78,11 @@ def create_app() -> FastAPI:
     }
     store = Store(data_root)
     store.recover_interrupted_jobs()
+    store.recover_interrupted_exports()
     pipeline = Pipeline(store, data_root)
+    exporter = ExportRunner(store, data_root)
     tickets: dict[str, float] = {}
+    export_tickets: dict[str, tuple[float, str]] = {}
     failed_pairs: dict[str, list[float]] = {}
     lock = threading.Lock()
 
@@ -79,7 +90,9 @@ def create_app() -> FastAPI:
     async def lifespan(app: FastAPI):
         loop = asyncio.get_running_loop()
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="shuttlestance-worker")
+        export_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="shuttlestance-export")
         app.state.executor = executor
+        app.state.export_executor = export_executor
 
         async def worker():
             while True:
@@ -95,16 +108,59 @@ def create_app() -> FastAPI:
                 else:
                     await asyncio.sleep(0.5)
 
-        task = asyncio.create_task(worker())
+        async def export_worker():
+            while True:
+                with lock:
+                    row = store.db.execute(
+                        "SELECT id FROM exports WHERE status='queued' ORDER BY created_at LIMIT 1"
+                    ).fetchone()
+                if row:
+                    await loop.run_in_executor(export_executor, exporter.run, row[0])
+                else:
+                    await asyncio.sleep(0.5)
+
+        tasks = [asyncio.create_task(worker()), asyncio.create_task(export_worker())]
         yield
-        task.cancel()
+        for task in tasks:
+            task.cancel()
+        exporter.shutdown()
         executor.shutdown(wait=False, cancel_futures=True)
+        export_executor.shutdown(wait=False, cancel_futures=True)
 
     app = FastAPI(title="ShuttleStance Local Engine", version=__version__, lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware, allow_origins=sorted(allowed_origins),
         allow_methods=["GET", "POST", "PATCH", "DELETE"], allow_headers=["Authorization", "Content-Type"],
     )
+
+    @app.middleware("http")
+    async def private_network_access(request: Request, call_next):
+        # Browsers ask permission before a public HTTPS page (e.g. the hosted frontend) may
+        # call a loopback address. Grant it only for origins the engine already allows.
+        response = await call_next(request)
+        if request.headers.get("origin") in allowed_origins and \
+                request.headers.get("access-control-request-private-network"):
+            response.headers["Access-Control-Allow-Private-Network"] = "true"
+        return response
+
+    def prune_tickets(table: dict) -> None:
+        now = time.time()
+        for key, entry in list(table.items()):
+            expiry = entry if isinstance(entry, (int, float)) else entry[0]
+            if expiry < now:
+                table.pop(key, None)
+
+    def issue_media_ticket() -> str:
+        prune_tickets(tickets)
+        ticket = secrets.token_urlsafe(24)
+        tickets[ticket] = time.time() + 600
+        return ticket
+
+    def issue_export_ticket(export_id: str) -> str:
+        prune_tickets(export_tickets)
+        ticket = secrets.token_urlsafe(24)
+        export_tickets[ticket] = (time.time() + 600, export_id)
+        return ticket
 
     def authenticate(authorization: str | None) -> None:
         if not authorization or not secrets.compare_digest(authorization, f"Bearer {engine_token}"):
@@ -206,8 +262,7 @@ def create_app() -> FastAPI:
         authenticate(authorization)
         if not store.video(video_id):
             raise HTTPException(status_code=404, detail="Video not found")
-        ticket = secrets.token_urlsafe(24)
-        tickets[ticket] = time.time() + 600
+        ticket = issue_media_ticket()
         return {"ticket": ticket, "expires_in": 600}
 
     @app.get("/api/videos/{video_id}/media")
@@ -263,14 +318,18 @@ def create_app() -> FastAPI:
         video = store.video(job["video_id"])
         if not rally or not video:
             raise HTTPException(status_code=404, detail="Rally not found")
+        if change.included is not None:
+            store.execute("UPDATE rallies SET included=? WHERE id=?", (int(change.included), rally_id))
+        if change.start_ts is None and change.end_ts is None:
+            # Inclusion changes and confirmations never invalidate pose checkpoints.
+            if change.confirm:
+                store.execute(
+                    "UPDATE rallies SET review_status=? WHERE id=?",
+                    ("confirmed" if rally["review_status"] != "corrected" else "corrected", rally_id),
+                )
+            return {"job": store.job(job_id), "rally": next(item for item in store.rallies(job_id) if item["id"] == rally_id)}
         start = rally["start_ts"] if change.start_ts is None else change.start_ts
         end = rally["end_ts"] if change.end_ts is None else change.end_ts
-        if change.start_ts is None and change.end_ts is None and change.confirm:
-            store.execute(
-                "UPDATE rallies SET review_status=? WHERE id=?",
-                ("confirmed" if rally["review_status"] != "corrected" else "corrected", rally_id),
-            )
-            return {"job": store.job(job_id), "rally": next(item for item in store.rallies(job_id) if item["id"] == rally_id)}
         if start < 0 or end <= start or end > video["duration"] + 0.001:
             raise HTTPException(status_code=400, detail="Require 0 ≤ start < end ≤ video duration")
         for other in store.rallies(job_id):
@@ -410,6 +469,127 @@ def create_app() -> FastAPI:
             "pose": json.loads(pose_path.read_text()) if pose_path.exists() else None,
         }
 
+    def require_export(export_id: str) -> dict:
+        record = store.export(export_id)
+        if not record:
+            raise HTTPException(status_code=404, detail="Export not found")
+        return record
+
+    def public_export(record: dict) -> dict:
+        current = {rally["id"]: rally for rally in store.rallies(record["job_id"])}
+        stale = any(
+            segment["rally_id"] not in current
+            or abs(current[segment["rally_id"]]["start_ts"] - segment["requested_start_ts"]) > 1e-6
+            or abs(current[segment["rally_id"]]["end_ts"] - segment["requested_end_ts"]) > 1e-6
+            for segment in (record.get("intervals") or [])
+        )
+        return {**record, "stale": stale}
+
+    @app.post("/api/jobs/{job_id}/exports", status_code=202)
+    def create_export(job_id: str, body: ExportRequest, authorization: str | None = Header(default=None)):
+        authenticate(authorization)
+        job = require_job(job_id)
+        if job["status"] != "completed":
+            raise HTTPException(status_code=409, detail="Rallies can be exported once analysis has completed")
+        rallies = store.rallies(job_id)
+        by_id = {rally["id"]: rally for rally in rallies}
+        if body.rally_ids is None:
+            selected = [rally for rally in rallies if rally["included"]]
+        else:
+            unknown = [rally_id for rally_id in body.rally_ids if rally_id not in by_id]
+            if unknown:
+                raise HTTPException(status_code=400, detail="Unknown rally id in rally_ids")
+            selected = sorted((by_id[rally_id] for rally_id in dict.fromkeys(body.rally_ids)), key=lambda r: r["index"])
+        if not selected:
+            raise HTTPException(status_code=400, detail="No rallies are selected for this export")
+        active = store.db.execute(
+            "SELECT id FROM exports WHERE job_id=? AND status IN ('queued','running')", (job_id,)
+        ).fetchone()
+        if active:
+            raise HTTPException(status_code=409, detail="This job already has an active export")
+        record = store.create_export(
+            secrets.token_hex(12), job_id, job["video_id"], body.mode, body.quality,
+            [rally["id"] for rally in selected],
+        )
+        return {"export": public_export(record)}
+
+    @app.get("/api/jobs/{job_id}/exports")
+    def list_exports(job_id: str, authorization: str | None = Header(default=None)):
+        authenticate(authorization)
+        require_job(job_id)
+        return {"exports": [public_export(record) for record in store.list_exports(job_id)]}
+
+    @app.get("/api/exports/{export_id}")
+    def get_export(export_id: str, authorization: str | None = Header(default=None)):
+        authenticate(authorization)
+        return {"export": public_export(require_export(export_id))}
+
+    @app.post("/api/exports/{export_id}/cancel")
+    def cancel_export(export_id: str, authorization: str | None = Header(default=None)):
+        authenticate(authorization)
+        record = require_export(export_id)
+        if record["status"] == "queued":
+            store.update_export(export_id, status="cancelled", message="Export cancelled before it started",
+                                completed_at=time.time())
+        elif record["status"] == "running":
+            exporter.cancel(export_id)
+        return {"export": public_export(store.export(export_id))}
+
+    @app.post("/api/exports/{export_id}/resume", status_code=202)
+    def resume_export(export_id: str, authorization: str | None = Header(default=None)):
+        authenticate(authorization)
+        record = require_export(export_id)
+        if record["status"] not in {"failed", "cancelled"}:
+            raise HTTPException(status_code=409, detail="Only failed or cancelled exports can be resumed")
+        active = store.db.execute(
+            "SELECT id FROM exports WHERE job_id=? AND status IN ('queued','running') AND id<>?",
+            (record["job_id"], export_id),
+        ).fetchone()
+        if active:
+            raise HTTPException(status_code=409, detail="This job already has an active export")
+        store.update_export(export_id, status="queued", progress=0, error=None, completed_at=None,
+                            message="Waiting for the export worker")
+        return {"export": public_export(store.export(export_id))}
+
+    @app.post("/api/exports/{export_id}/ticket")
+    def export_ticket(export_id: str, authorization: str | None = Header(default=None)):
+        authenticate(authorization)
+        record = require_export(export_id)
+        if record["status"] != "completed":
+            raise HTTPException(status_code=409, detail="The export is not ready to download")
+        return {"ticket": issue_export_ticket(export_id), "expires_in": 600}
+
+    @app.get("/api/exports/{export_id}/download")
+    def download_export(export_id: str, ticket: str | None = None, authorization: str | None = Header(default=None)):
+        if ticket:
+            entry = export_tickets.get(ticket)
+            if not entry or entry[1] != export_id or entry[0] < time.time():
+                export_tickets.pop(ticket, None)
+                raise HTTPException(status_code=401, detail="Download ticket expired")
+        else:
+            authenticate(authorization)
+        record = require_export(export_id)
+        if record["status"] != "completed":
+            raise HTTPException(status_code=409, detail="The export is not ready to download")
+        path = data_root / record["output_path"]
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="The exported file is no longer on this computer")
+        return FileResponse(
+            path, media_type="application/zip" if path.suffix == ".zip" else "video/mp4",
+            filename=record["filename"] or path.name,
+        )
+
+    @app.delete("/api/exports/{export_id}")
+    def delete_export(export_id: str, authorization: str | None = Header(default=None)):
+        authenticate(authorization)
+        record = require_export(export_id)
+        if record["status"] in {"queued", "running"}:
+            raise HTTPException(status_code=409, detail="Cancel the export before deleting it")
+        import shutil
+        shutil.rmtree(data_root / "exports" / export_id, ignore_errors=True)
+        store.delete_export(export_id)
+        return {"deleted": export_id}
+
     @app.delete("/api/videos/{video_id}")
     def delete_video(video_id: str, authorization: str | None = Header(default=None)):
         authenticate(authorization)
@@ -421,10 +601,17 @@ def create_app() -> FastAPI:
         ).fetchone()
         if active:
             raise HTTPException(status_code=409, detail="Cancel processing before deleting this video")
+        active_export = store.db.execute(
+            "SELECT id FROM exports WHERE video_id=? AND status IN ('queued','running')", (video_id,)
+        ).fetchone()
+        if active_export:
+            raise HTTPException(status_code=409, detail="Cancel the active export before deleting this video")
         import shutil
         shutil.rmtree(data_root / "videos" / video_id, ignore_errors=True)
         for job in store.db.execute("SELECT id FROM jobs WHERE video_id=?", (video_id,)).fetchall():
             shutil.rmtree(data_root / "jobs" / job[0], ignore_errors=True)
+        for record in store.exports_for_video(video_id):
+            shutil.rmtree(data_root / "exports" / record["id"], ignore_errors=True)
         store.execute("DELETE FROM videos WHERE id=?", (video_id,))
         return {"deleted": video_id}
 
