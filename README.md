@@ -1,6 +1,6 @@
 # ShuttleStance
 
-Local-first badminton video ingestion, player tracking, timestamped 2D pose estimation and rally-boundary review. The hosted frontend is optional; footage, models and detailed analysis run and remain on the user's computer.
+Local-first badminton video ingestion, player tracking, timestamped 2D pose estimation, rally-boundary review and rally clip export. The hosted frontend is optional; footage, models and detailed analysis run and remain on the user's computer.
 
 ## Quick start
 
@@ -38,21 +38,21 @@ Default storage is `~/.shuttlestance`. Existing `~/.rallyscope` installations ar
 The repository includes `netlify.toml`, with `VITE_ENGINE_URL=http://127.0.0.1:8765` for the hosted frontend.
 
 1. Create a Netlify site from the GitHub repository and accept the detected `npm run build` / `dist` settings.
-2. After Netlify assigns your site URL, allow that exact origin on the local engine. For example, on macOS/Linux:
+2. The hosted frontend is https://shuttlestance.netlify.app. Allow that exact origin on the local engine. For example, on macOS/Linux:
 
    ```bash
-   export SHUTTLESTANCE_ALLOWED_ORIGINS="https://your-site.netlify.app,http://localhost:3000"
+   export SHUTTLESTANCE_ALLOWED_ORIGINS="https://shuttlestance.netlify.app,http://localhost:3000"
    npm run engine
    ```
 
    On PowerShell:
 
    ```powershell
-   $env:SHUTTLESTANCE_ALLOWED_ORIGINS="https://your-site.netlify.app,http://localhost:3000"
+   $env:SHUTTLESTANCE_ALLOWED_ORIGINS="https://shuttlestance.netlify.app,http://localhost:3000"
    npm run engine
    ```
 
-3. Open the Netlify site and enter the pairing code printed by the engine. The browser exchanges it for an engine token and uses short-lived tickets for video playback.
+3. Open https://shuttlestance.netlify.app and enter the pairing code printed by the engine. The browser exchanges it for an engine token and uses short-lived tickets for video playback and export downloads.
 
 Only the static frontend is public. Do not expose the engine port publicly. Each user processes on their own computer; the developer's machine does not need to remain online.
 
@@ -63,17 +63,19 @@ Only the static frontend is public. Do not expose the engine port publicly. Each
 - **2D pose:** YOLOv8n-pose in buffered candidate intervals; 17 COCO joints, normalised coordinates, detection/joint confidence, missing values, bounded interpolation and temporal median filtering. Raw and display values are separate.
 - **Rally review:** motion/activity candidates with configurable buffers. Users can confirm or correct boundaries. Corrections preserve original detector values and invalidate only the affected pose checkpoint.
 - **Playback:** play/pause, seek/scrub, approximate frame stepping, player boxes, skeleton overlays, player visibility and joint inspection.
+- **Rally export:** include or exclude reviewed rallies, then export one merged MP4 or one file per rally in a ZIP with a provenance manifest. **Accurate** quality re-encodes (libx264 CRF 18 / AAC) and cuts on the exact requested presentation timestamps. **Fast** quality stream-copies: each clip starts at the preceding keyframe and may include extra footage, which the application reports. Exports record progress, can be cancelled, retried and deleted, are flagged when rally boundaries change afterwards, and never modify the original.
 - **Reliability:** progress, cancellation, resume, per-rally checkpoints, pose-only reprocessing, CPU fallback, automatic CUDA selection when supported, and model/pipeline hashes.
 
 Rally candidates are not serve, contact, fault or shuttle detections. Confidence describes activity separation, not correctness. No shot classification, tactical analysis, professional comparison, court calibration, 3D reconstruction, AI coaching or cloud synchronisation is claimed.
 
 ## Storage and data schemas
 
-- `~/.shuttlestance/shuttlestance.sqlite3` (or the legacy `rallyscope.sqlite3`): videos, jobs, configurations and rally metadata.
+- `~/.shuttlestance/shuttlestance.sqlite3` (or the legacy `rallyscope.sqlite3`): videos, jobs, configurations, rally metadata (including the export include/exclude choice) and export records.
 - `videos/<persistent-id>/original.*`: untouched source footage.
 - `videos/<id>/frame_timestamps.npy`: FFprobe presentation timestamps.
 - `jobs/<job-id>/lightweight.npz`: compressed raw tracks, stabilised player boxes, motion and speed samples.
 - `jobs/<job-id>/pose_<rally-id>.npz`: compressed pose sequences with `timestamps`, `player_ids`, `detection_conf`, `boxes`, `raw_keypoints`, `keypoints`, `states` and `keypoint_names`.
+- `exports/<export-id>/`: cut segments, the output file (`output.mp4` or `output.zip`) and `manifest.json` with the job, video hash, requested and measured intervals, review status, pipeline version and output SHA-256.
 
 Pose arrays are `(player-sample, 17, 3)` with normalised x/y and confidence. Missing display coordinates are NaN (JSON `null`). States are `0` measured, `1` interpolated, `2` temporally filtered and `255` missing. Raw values are never overwritten.
 

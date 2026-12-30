@@ -13,6 +13,8 @@ type Props = {
   onVisiblePlayers: (ids: number[]) => void;
   onActiveRally: (rally: Rally | null) => void;
   onTime: (time: number) => void;
+  /** Ask the stage to jump to a rally's start (with a short lead-in) and play it. */
+  previewRequest?: { rallyId: string; token: number } | null;
 };
 
 function playerColor(id: number, ids: number[]) {
@@ -20,7 +22,7 @@ function playerColor(id: number, ids: number[]) {
   return palette[index >= 0 ? index % palette.length : id % palette.length];
 }
 
-export default function VideoStage({ video, job, rallies, tracks, poses, visiblePlayers, onVisiblePlayers, onActiveRally, onTime }: Props) {
+export default function VideoStage({ video, job, rallies, tracks, poses, visiblePlayers, onVisiblePlayers, onActiveRally, onTime, previewRequest }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [time, setTime] = useState(0);
@@ -169,6 +171,21 @@ export default function VideoStage({ video, job, rallies, tracks, poses, visible
     } else element.pause();
   };
 
+  useEffect(() => {
+    if (!previewRequest) return;
+    const rally = rallies.find((item) => item.id === previewRequest.rallyId);
+    const element = videoRef.current;
+    if (!rally || !element) return;
+    element.pause();
+    seek(Math.max(0, rally.start_ts - 0.5));
+    // Call play() directly: readyState dips during a seek and `loadeddata` does not fire again
+    // for already-loaded media. The browser starts playback once the seek completes.
+    element.play().catch((error) => {
+      console.warn("Preview playback failed", error);
+      if (!(error instanceof DOMException && error.name === "AbortError")) setMediaError(`Preview playback failed: ${error instanceof Error ? error.message : "unknown error"}`);
+    });
+  }, [previewRequest?.token]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const clickCanvas = (event: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
     const x = (event.clientX - rect.left) / rect.width;
@@ -223,7 +240,7 @@ export default function VideoStage({ video, job, rallies, tracks, poses, visible
           </div>
           <input className="scrubber" aria-label="Video timeline" type="range" min={0} max={Math.max(video.duration - 0.001, 0.001)} step={0.001} value={time} onChange={(event) => seek(Number(event.target.value))} />
           <div className="rally-strip">
-            {rallies.map((rally) => <button key={rally.id} className={`rally-segment ${activeRally?.id === rally.id ? "active" : ""}`} style={{ left: `${rally.start_ts / video.duration * 100}%`, width: `${Math.max((rally.end_ts - rally.start_ts) / video.duration * 100, 0.5)}%` }} onClick={() => seek(rally.start_ts)} title={`Candidate ${rally.index + 1}: ${rally.start_ts.toFixed(2)}–${rally.end_ts.toFixed(2)}s`} />)}
+            {rallies.map((rally) => <button key={rally.id} className={`rally-segment ${activeRally?.id === rally.id ? "active" : ""} ${rally.included === false ? "excluded" : ""}`} style={{ left: `${rally.start_ts / video.duration * 100}%`, width: `${Math.max((rally.end_ts - rally.start_ts) / video.duration * 100, 0.5)}%` }} onClick={() => seek(rally.start_ts)} title={`Candidate ${rally.index + 1}: ${rally.start_ts.toFixed(2)}–${rally.end_ts.toFixed(2)}s${rally.included === false ? " (excluded from export)" : ""}`} />)}
           </div>
         </div>
       </div>
