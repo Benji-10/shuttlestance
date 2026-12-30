@@ -88,6 +88,43 @@ export type MovementReport = {
   method: string;
 };
 
+export type ShuttleFlight = {
+  start_ts: number;
+  end_ts: number;
+  duration_s: number;
+  hits: number;
+  coverage: number;
+  smoothness_px: number;
+  start: [number, number];
+  end: [number, number];
+  apex: [number, number];
+  path_px: number;
+  mean_speed_px_s: number;
+  /** [timestamp, x, y] in normalised image coordinates. */
+  points: number[][];
+  shape: "high arc" | "descending" | "flat and fast" | "mixed";
+};
+export type ShuttleContact = {
+  ts: number;
+  player_id: number;
+  basis: "position" | "alternation";
+  position: [number, number];
+  gap_s: number;
+  outgoing_shape: ShuttleFlight["shape"];
+};
+export type ShuttleRally = {
+  rally_id: string;
+  index: number;
+  status: "pending" | "completed" | "skipped";
+  flights: ShuttleFlight[];
+  contacts: ShuttleContact[];
+  discarded_short: number;
+  discarded_near_body: number;
+  interval?: [number, number];
+  method: string | null;
+};
+export type ShuttleReport = { rallies: ShuttleRally[]; method: string };
+
 export type ExportRecord = {
   id: string;
   job_id: string;
@@ -308,6 +345,14 @@ export class EngineClient {
 
   movement(jobId: string) {
     return this.request<{ movement: MovementReport }>(`/api/jobs/${jobId}/movement`);
+  }
+
+  shuttle(jobId: string) {
+    return this.request<ShuttleReport>(`/api/jobs/${jobId}/shuttle`);
+  }
+
+  trackShuttle(jobId: string) {
+    return this.request<{ job: Job }>(`/api/jobs/${jobId}/shuttle`, { method: "POST" });
   }
 
   cancel(id: string) {
