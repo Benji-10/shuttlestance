@@ -50,6 +50,44 @@ export type ExportSegment = {
 export type ExportMode = "merged" | "individual";
 export type ExportQuality = "accurate" | "fast";
 
+export type CourtReference = { id: string; label: string; court: [number, number] };
+export type CalibrationPoint = { ref: string; x: number; y: number; error_m: number };
+export type CourtCalibration = {
+  video_id: string;
+  frame_ts: number;
+  homography: number[][];
+  inverse: number[][];
+  points: CalibrationPoint[];
+  rms_residual_m: number;
+  max_residual_m: number;
+  point_count: number;
+  created_at: number;
+  updated_at: number;
+  /** Court lines (and the net line last) mapped into normalised image coordinates. */
+  overlay: number[][][];
+};
+export type MovementStats = {
+  distance_m: number;
+  observed_s: number;
+  unobserved_s: number;
+  mean_speed_mps: number | null;
+  peak_speed_mps: number;
+  zone_fraction: { front: number; mid: number; rear: number; outside: number };
+  mean_base_distance_m: number | null;
+};
+export type MovementPlayer = {
+  player_id: number;
+  positions: { t: number; x: number; y: number }[];
+  total: MovementStats;
+  rallies: { rally_id: string; index: number; start_ts: number; end_ts: number; stats: MovementStats }[];
+};
+export type MovementReport = {
+  players: MovementPlayer[];
+  sample_fps: number;
+  calibration_rms_m: number;
+  method: string;
+};
+
 export type ExportRecord = {
   id: string;
   job_id: string;
@@ -252,6 +290,24 @@ export class EngineClient {
     if (!engineUrl) return `/api/exports/${id}/download`;
     const { ticket } = await this.request<{ ticket: string }>(`/api/exports/${id}/ticket`, { method: "POST" });
     return `${engineUrl}/api/exports/${id}/download?ticket=${encodeURIComponent(ticket)}`;
+  }
+
+  calibration(videoId: string) {
+    return this.request<{ calibration: CourtCalibration | null; reference_points: CourtReference[] }>(`/api/videos/${videoId}/calibration`);
+  }
+
+  saveCalibration(videoId: string, frameTs: number, points: { ref: string; x: number; y: number }[]) {
+    return this.request<{ calibration: CourtCalibration }>(`/api/videos/${videoId}/calibration`, {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ frame_ts: frameTs, points }),
+    });
+  }
+
+  deleteCalibration(videoId: string) {
+    return this.request<{ deleted: string }>(`/api/videos/${videoId}/calibration`, { method: "DELETE" });
+  }
+
+  movement(jobId: string) {
+    return this.request<{ movement: MovementReport }>(`/api/jobs/${jobId}/movement`);
   }
 
   cancel(id: string) {

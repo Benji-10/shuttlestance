@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
-import { api, defaultConfig, PairingRequiredError, type ExportMode, type ExportQuality, type ExportRecord, type Job, type PoseFrame, type ProcessConfig, type Rally, type Track, type VideoMetadata } from "./types";
+import { api, defaultConfig, PairingRequiredError, type CourtCalibration, type CourtReference, type ExportMode, type ExportQuality, type ExportRecord, type Job, type MovementReport, type PoseFrame, type ProcessConfig, type Rally, type Track, type VideoMetadata } from "./types";
 import VideoStage from "./VideoStage";
+import CourtCalibrator, { SHORT_LABELS, type CalibrationPick } from "./CourtCalibrator";
+import MovementPanel from "./MovementPanel";
 
 type View = "library" | "studio";
 type PairState = { needed: boolean; code: string; error: string; busy: boolean };
@@ -58,6 +60,15 @@ export default function App() {
   const [exportBusy, setExportBusy] = useState(false);
   const [includeBusy, setIncludeBusy] = useState<string | null>(null);
   const [previewRequest, setPreviewRequest] = useState<PreviewRequest | null>(null);
+  const [calibration, setCalibration] = useState<CourtCalibration | null>(null);
+  const [references, setReferences] = useState<CourtReference[]>([]);
+  const [movement, setMovement] = useState<MovementReport | null>(null);
+  const [calibrating, setCalibrating] = useState(false);
+  const [calibPoints, setCalibPoints] = useState<Record<string, CalibrationPick>>({});
+  const [activeRef, setActiveRef] = useState<string | null>(null);
+  const [calibFrame, setCalibFrame] = useState(1);
+  const [calibBusy, setCalibBusy] = useState(false);
+  const [seekRequest, setSeekRequest] = useState<{ time: number; token: number } | null>(null);
 
   const showError = (error: unknown) => {
     if (error instanceof PairingRequiredError) {
@@ -85,14 +96,27 @@ export default function App() {
     if (rally) setRallyEdit({ start: rally.start_ts, end: rally.end_ts });
   }, [selectedRally, rallies.find((rally) => rally.index === selectedRally)?.id]);
 
-  const loadOutputs = async (jobId: string) => {
+  const loadMovement = async (jobId: string) => {
+    try { setMovement((await api.movement(jobId)).movement); }
+    catch (error) { showError(error); }
+  };
+
+  const loadOutputs = async (jobId: string, withMovement = false) => {
     try {
       const [trackResult, summaryResult, exportResult] = await Promise.all([api.tracks(jobId), api.summary(jobId), api.exports(jobId)]);
       setTracks(trackResult.tracks);
       setSummary(summaryResult);
       setExports(exportResult.exports);
       setVisiblePlayers([...new Set(trackResult.tracks.map((track) => track.playerId))].sort((a, b) => a - b));
+      if (withMovement) await loadMovement(jobId);
     } catch (error) { showError(error); }
+  };
+
+  const loadCalibration = async (videoId: string) => {
+    const result = await api.calibration(videoId);
+    setCalibration(result.calibration);
+    setReferences(result.reference_points);
+    return result.calibration;
   };
 
   const selectVideo = async (id: string, viewAfter = "studio" as View) => {
@@ -104,14 +128,17 @@ export default function App() {
       setTracks([]);
       setPoseCache({});
       setExports([]);
+      setMovement(null);
+      setCalibrating(false);
       setActiveRally(null);
       setSelectedRally(0);
       setView(viewAfter);
+      const calibrated = await loadCalibration(id);
       if (result.job) {
         setConfig({ ...defaultConfig, ...JSON.parse(result.job.config_json) });
         const details = await api.job(result.job.id);
         setRallies(details.rallies);
-        if (details.job.status === "completed") await loadOutputs(details.job.id);
+        if (details.job.status === "completed") await loadOutputs(details.job.id, Boolean(calibrated));
       }
     } catch (error) { showError(error); }
   };
@@ -159,7 +186,7 @@ export default function App() {
         setJob(result.job);
         setRallies(result.rallies);
         if (result.job.status === "completed") {
-          await loadOutputs(result.job.id);
+          await loadOutputs(result.job.id, Boolean(calibration));
           await refreshVideos();
         }
         if (result.job.status === "failed") setNotice(result.job.error || "Processing failed");
@@ -282,6 +309,60 @@ export default function App() {
     } catch (error) { showError(error); }
   };
 
+  const nextUnmarked = (points: Record<string, CalibrationPick>, after?: string) => {
+    const order = references.map((reference) => reference.id);
+    const start = after ? order.indexOf(after) + 1 : 0;
+    return order.slice(start).find((id) => !points[id]) || order.find((id) => !points[id]) || null;
+  };
+
+  const startCalibrating = () => {
+    if (!video) return;
+    const points: Record<string, CalibrationPick> = {};
+    for (const point of calibration?.points || []) points[point.ref] = { x: point.x, y: point.y };
+    setCalibPoints(points);
+    setActiveRef(nextUnmarked(points));
+    const frame = calibration?.frame_ts ?? Math.min(1, video.duration / 2);
+    setCalibFrame(frame);
+    setSeekRequest({ time: frame, token: Date.now() });
+    setCalibrating(true);
+  };
+
+  const pickCourtPoint = (x: number, y: number) => {
+    if (!activeRef) return;
+    setCalibPoints((current) => {
+      const updated = { ...current, [activeRef]: { x, y } };
+      setActiveRef(nextUnmarked(updated, activeRef));
+      return updated;
+    });
+  };
+
+  const saveCalibration = async () => {
+    if (!video || !job) return;
+    setCalibBusy(true);
+    setNotice("");
+    try {
+      const result = await api.saveCalibration(video.id, calibFrame, Object.entries(calibPoints).map(([ref, point]) => ({ ref, x: point.x, y: point.y })));
+      setCalibration(result.calibration);
+      setCalibrating(false);
+      setNotice(`Court calibrated: fit error ${(result.calibration.rms_residual_m * 100).toFixed(1)} cm over ${result.calibration.point_count} points.`);
+      if (job.status === "completed") await loadMovement(job.id);
+    } catch (error) { showError(error); }
+    finally { setCalibBusy(false); }
+  };
+
+  const removeCalibration = async () => {
+    if (!video) return;
+    setCalibBusy(true);
+    try {
+      await api.deleteCalibration(video.id);
+      setCalibration(null);
+      setMovement(null);
+      setCalibrating(false);
+      setNotice("Court calibration removed. Movement statistics are hidden until the court is calibrated again.");
+    } catch (error) { showError(error); }
+    finally { setCalibBusy(false); }
+  };
+
   if (view === "studio" && video && job) {
     const activePoses = activeRally ? poseCache[activeRally.id] || [] : [];
     const completed = job.status === "completed";
@@ -292,6 +373,7 @@ export default function App() {
       ? Math.max(...includedRallies.map((rally) => rally.end_ts)) - Math.min(...includedRallies.map((rally) => rally.start_ts)) - includedDuration
       : 0;
     const exportActive = exports.some((item) => item.status === "queued" || item.status === "running");
+    const calibrationMarkers = references.filter((reference) => calibPoints[reference.id]).map((reference) => ({ ...calibPoints[reference.id], label: SHORT_LABELS[reference.id] || reference.label }));
     return <div className="app studio-app">
       <header className="topbar">
         <button className="brand" onClick={() => { setView("library"); refreshVideos(); }}><span className="brand-mark">S</span><span>ShuttleStance</span></button>
@@ -316,8 +398,15 @@ export default function App() {
           <p className="small muted">Models and footage are processed on this computer. No video is uploaded to Neon or cloud object storage.</p>
         </div>}
         <div className="analysis-layout">
-          <VideoStage video={video} job={job} rallies={rallies} tracks={tracks} poses={activePoses} visiblePlayers={visiblePlayers} onVisiblePlayers={setVisiblePlayers} onActiveRally={setActiveRally} onTime={() => undefined} previewRequest={previewRequest} />
+          <div className="stage-column">
+            <VideoStage video={video} job={job} rallies={rallies} tracks={tracks} poses={activePoses} visiblePlayers={visiblePlayers} onVisiblePlayers={setVisiblePlayers} onActiveRally={setActiveRally} onTime={() => undefined} previewRequest={previewRequest} seekRequest={seekRequest} courtLines={calibration?.overlay} markers={calibrating ? calibrationMarkers : undefined} pickMode={calibrating} onPick={pickCourtPoint} />
+            {completed && (movement ? <MovementPanel report={movement} rallies={rallies} calibration={calibration} /> : <section className="panel movement-panel placeholder"><div className="eyebrow">MOVEMENT</div><p className="small muted">Distance, speed and court position need the court mapped to metres. Use <b>Court calibration</b> to mark the line intersections on a frame.</p></section>)}
+          </div>
           <aside className="analysis-sidebar">
+            <CourtCalibrator calibration={calibration} references={references} points={calibPoints} activeRef={activeRef} editing={calibrating} frameTs={calibFrame} videoDuration={video.duration} busy={calibBusy}
+              onStartEditing={startCalibrating} onCancel={() => setCalibrating(false)} onSave={saveCalibration} onRemove={removeCalibration}
+              onSetActive={setActiveRef} onClearPoint={(ref) => { setCalibPoints((current) => { const updated = { ...current }; delete updated[ref]; return updated; }); setActiveRef(ref); }}
+              onFrameTs={setCalibFrame} onShowFrame={() => setSeekRequest({ time: calibFrame, token: Date.now() })} />
             <section className="panel">
               <div className="panel-title"><div><div className="eyebrow">RALLY CANDIDATES</div><h3>{rallies.length || "—"}</h3></div><span className="subtle-badge">Review required</span></div>
               <p className="small muted">Activity-based intervals, not shuttle/contact detection. Correct or confirm boundaries before relying on them.</p>
