@@ -32,7 +32,7 @@ Nano pose was retained for CPU practicality. On two difficult frames, nano infer
 
 ## Checks passed
 
-- `npm test`: **19 passed**. Tests cover conservative rally fallback, candidate generation, interpolation and missing joints, timestamp injection, identity-switch stabilisation, SQLite persistence/recovery, API authentication/origin pairing, manual rally correction, export cut accuracy, keyframe alignment, stream-copy A/V sync, export cancellation/failure recording, export API behaviour (selection, tickets, staleness, deletion), homography recovery on a synthetic oblique camera, rejection of invalid calibration input, movement distance/speed/zone statistics on a synthetic path and the calibration API lifecycle (save, read, delete, movement refusal before calibration).
+- `npm test`: **19 passed**. Tests cover conservative rally fallback, candidate generation, interpolation and missing joints, timestamp injection, identity-switch stabilisation, SQLite persistence/recovery, API authentication/origin pairing, manual rally correction, export cut accuracy, keyframe alignment, stream-copy A/V sync, export cancellation/failure recording, export API behaviour (selection, tickets, staleness, deletion), homography recovery on a synthetic oblique camera, rejection of invalid calibration input, movement distance/speed/zone statistics on a synthetic path and the calibration API lifecycle (save, read, delete, movement refusal before calibration), and a CORS preflight check for every HTTP method the frontend uses (GET, POST, PATCH, PUT, DELETE).
 - `npm run build`: TypeScript and production Vite build passed.
 - Preview check: port 3000 returned HTTP 200 and `status: ready`.
 - At pose timestamp 3.166667 seconds, both skeletons aligned with the original frame at presentation timestamp 3.166667 seconds.
@@ -72,6 +72,7 @@ Real clip (same footage, frame at 3.00 s):
 - Lines not used in the fit land where the rules put them: the singles sidelines project to 0.47 m and 5.63 m (regulation 0.46 m and 5.64 m) and the base of the net to 6.66 m (net line at 6.70 m).
 - A fit using only the four back-line corners, the minimum input, predicts all twelve service-line intersections to within 4 cm.
 - An earlier attempt that used the wall/floor edge as the far back line gave a 99.7 cm fit, which the "Poor fit" label flagged. A corner click aimed 4 pixels away from the measured intersection produced a 5 cm error on that point, shown in the per-point list.
+- A scripted cross-origin preflight from the hosted frontend's origin for the calibration `PUT` was at first rejected with 400: the engine's CORS method list did not include `PUT`, which the same-origin development proxy cannot reveal. The method list now includes `PUT`, the preflight returns 200 with `Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE`, and a unit test fails if any method the frontend uses is dropped.
 - Clicking on the video in the browser registered a corner within 1 display pixel of its measured position. "Fit court", "Adjust points" and "Remove" worked; after removal the movement panel shows a placeholder explaining that calibration is needed.
 
 Movement from the existing 6 fps tracking (86 and 84 samples, 0.00–14.17 s), with no re-processing:
@@ -90,7 +91,7 @@ Movement from the existing 6 fps tracking (86 and 84 samples, 0.00–14.17 s), w
 
 ## Hosted frontend
 
-`https://shuttlestance.netlify.app` serves the production build with the engine URL baked in and security headers present. The engine answers the browser's private-network preflight for allowed origins (`Access-Control-Allow-Private-Network: true`) and still returns 403 for disallowed origins. **The path from a public HTTPS page to the loopback engine has only been verified with scripted requests, not from a real browser session on the user's machine**; browser policies for local-network access differ by vendor and version.
+`https://shuttlestance.netlify.app` serves the production build with the engine URL baked in and security headers present. The engine answers the browser's private-network preflight for allowed origins (`Access-Control-Allow-Private-Network: true`) and still returns 403 for disallowed origins. Preflight requests succeed for every method the frontend uses (GET, POST, PATCH, PUT and DELETE). **The path from a public HTTPS page to the loopback engine has only been verified with scripted requests, not from a real browser session on the user's machine**; browser policies for local-network access differ by vendor and version.
 
 ## Known limitations
 

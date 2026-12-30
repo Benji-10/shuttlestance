@@ -19,8 +19,10 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from . import DEFAULT_CONFIG, KEYPOINT_NAMES, MODEL_NAME, PIPELINE_VERSION, __version__
+from .court import CalibrationError, court_overlay, fit_homography, reference_catalogue
 from .export import ExportRunner
 from .media import ingest_upload, probe_video, read_upload
+from .movement import movement_report
 from .paths import data_root as resolve_data_root
 from .pipeline import Pipeline
 from .store import Store
@@ -55,6 +57,17 @@ class ExportRequest(BaseModel):
     mode: str = Field(default="merged", pattern="^(merged|individual)$")
     quality: str = Field(default="accurate", pattern="^(accurate|fast)$")
     rally_ids: list[str] | None = None
+
+
+class CalibrationPoint(BaseModel):
+    ref: str
+    x: float = Field(ge=0.0, le=1.0)
+    y: float = Field(ge=0.0, le=1.0)
+
+
+class CalibrationRequest(BaseModel):
+    frame_ts: float = Field(default=0.0, ge=0.0)
+    points: list[CalibrationPoint]
 
 
 def create_app() -> FastAPI:
@@ -130,7 +143,7 @@ def create_app() -> FastAPI:
     app = FastAPI(title="ShuttleStance Local Engine", version=__version__, lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware, allow_origins=sorted(allowed_origins),
-        allow_methods=["GET", "POST", "PATCH", "DELETE"], allow_headers=["Authorization", "Content-Type"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"], allow_headers=["Authorization", "Content-Type"],
     )
 
     @app.middleware("http")
@@ -233,8 +246,8 @@ def create_app() -> FastAPI:
             existing = store.video(video_id)
             if not existing:
                 store.execute(
-                    """INSERT INTO videos(id,original_name,source_path,sha256,duration,width,height,
-                       codec,pixel_format,average_fps,r_frame_rate,rotation,frame_count,metadata_json,created_at)
+                    """INSERT INTO videos(id,original_name,source_path,sha256,duration,width,height,codec,
+                       pixel_format,average_fps,r_frame_rate,rotation,frame_count,metadata_json,created_at)
                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         video_id, Path(file.filename).name, metadata["source_path"], metadata["sha256"],
@@ -468,6 +481,66 @@ def create_app() -> FastAPI:
             "tracking": json.loads(tracking_path.read_text()) if tracking_path.exists() else None,
             "pose": json.loads(pose_path.read_text()) if pose_path.exists() else None,
         }
+
+    @app.get("/api/jobs/{job_id}/movement")
+    def get_movement(job_id: str, authorization: str | None = Header(default=None)):
+        authenticate(authorization)
+        job = require_job(job_id)
+        if job["status"] != "completed":
+            raise HTTPException(status_code=409, detail="Movement statistics need a completed analysis")
+        calibration = store.calibration(job["video_id"])
+        if not calibration:
+            raise HTTPException(status_code=409, detail="Calibrate the court before requesting movement statistics")
+        path = data_root / "jobs" / job_id / "lightweight.npz"
+        if not path.exists():
+            raise HTTPException(status_code=409, detail="Tracking checkpoints are unavailable for this job")
+        with np.load(path) as data:
+            player_boxes = data["player_boxes"]
+        config = {**DEFAULT_CONFIG, **json.loads(job["config_json"])}
+        return {"movement": movement_report(player_boxes, calibration["homography"], store.rallies(job_id),
+                                             config["lightweight_fps"], calibration["rms_residual_m"])}
+
+    def public_calibration(record: dict | None) -> dict | None:
+        if not record:
+            return None
+        return {**record, "overlay": court_overlay(record["inverse"])}
+
+    @app.get("/api/videos/{video_id}/calibration")
+    def get_calibration(video_id: str, authorization: str | None = Header(default=None)):
+        authenticate(authorization)
+        if not store.video(video_id):
+            raise HTTPException(status_code=404, detail="Video not found")
+        return {"calibration": public_calibration(store.calibration(video_id)),
+                "reference_points": reference_catalogue()}
+
+    @app.put("/api/videos/{video_id}/calibration")
+    def put_calibration(video_id: str, body: CalibrationRequest, authorization: str | None = Header(default=None)):
+        authenticate(authorization)
+        video = store.video(video_id)
+        if not video:
+            raise HTTPException(status_code=404, detail="Video not found")
+        if body.frame_ts > video["duration"] + 0.001:
+            raise HTTPException(status_code=400, detail="The calibration frame is beyond the end of the video")
+        try:
+            fit = fit_homography([point.model_dump() for point in body.points])
+        except CalibrationError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        record = store.set_calibration(video_id, body.frame_ts, fit)
+        video_dir = data_root / "videos" / video_id
+        video_dir.mkdir(parents=True, exist_ok=True)
+        (video_dir / "calibration.json").write_text(json.dumps(
+            {"video_id": video_id, "frame_ts": body.frame_ts, **fit}, indent=2
+        ))
+        return {"calibration": public_calibration(record)}
+
+    @app.delete("/api/videos/{video_id}/calibration")
+    def delete_calibration(video_id: str, authorization: str | None = Header(default=None)):
+        authenticate(authorization)
+        if not store.video(video_id):
+            raise HTTPException(status_code=404, detail="Video not found")
+        store.delete_calibration(video_id)
+        (data_root / "videos" / video_id / "calibration.json").unlink(missing_ok=True)
+        return {"deleted": video_id}
 
     def require_export(export_id: str) -> dict:
         record = store.export(export_id)

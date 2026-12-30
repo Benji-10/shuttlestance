@@ -84,6 +84,13 @@ CREATE TABLE IF NOT EXISTS exports (
     completed_at REAL
 );
 CREATE INDEX IF NOT EXISTS exports_video_idx ON exports(video_id);
+CREATE TABLE IF NOT EXISTS calibrations (
+    video_id TEXT PRIMARY KEY REFERENCES videos(id) ON DELETE CASCADE,
+    frame_ts REAL NOT NULL,
+    calibration_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
 """
 
 
@@ -184,8 +191,7 @@ class Store:
             result.append(item)
         return result
 
-    def create_export(self, export_id: str, job_id: str, video_id: str, mode: str, quality: str,
-                      rally_ids: list[str]) -> dict[str, Any]:
+    def create_export(self, export_id: str, job_id: str, video_id: str, mode: str, quality: str) -> dict[str, Any]:
         now = time.time()
         self.execute(
             """INSERT INTO exports(id,job_id,video_id,status,mode,quality,rally_ids_json,progress,
@@ -227,6 +233,29 @@ class Store:
 
     def delete_export(self, export_id: str) -> None:
         self.execute("DELETE FROM exports WHERE id=?", (export_id,))
+
+    def calibration(self, video_id: str) -> dict[str, Any] | None:
+        row = self.db.execute("SELECT * FROM calibrations WHERE video_id=?", (video_id,)).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item.update(json.loads(item.pop("calibration_json")))
+        return item
+
+    def set_calibration(self, video_id: str, frame_ts: float, calibration: dict[str, Any]) -> dict[str, Any]:
+        now = time.time()
+        self.db.execute(
+            """INSERT INTO calibrations(video_id,frame_ts,calibration_json,created_at,updated_at)
+               VALUES(?,?,?,?,?)
+               ON CONFLICT(video_id) DO UPDATE SET frame_ts=excluded.frame_ts,
+               calibration_json=excluded.calibration_json, updated_at=excluded.updated_at""",
+            (video_id, frame_ts, json.dumps(calibration), now, now),
+        )
+        self.db.commit()
+        return self.calibration(video_id)
+
+    def delete_calibration(self, video_id: str) -> None:
+        self.execute("DELETE FROM calibrations WHERE video_id=?", (video_id,))
 
     def recover_interrupted_exports(self) -> None:
         self.execute(

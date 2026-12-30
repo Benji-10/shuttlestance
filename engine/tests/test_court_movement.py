@@ -46,7 +46,7 @@ def test_homography_recovers_a_known_camera_mapping():
 
 def test_calibration_reports_residuals_and_rejects_bad_input():
     from engine.court import CalibrationError, REFERENCE_POINTS, fit_homography
-    refs = ["back_left_a", "back_right_a", "back_left_b", "back_right_b", "short_left_a", "short_right_a"]
+    refs = ["back_left_a", "back_right_a", "back_right_b", "back_left_b", "short_left_a", "short_right_a"]
     points = [{"ref": ref, "x": float(to_image(REFERENCE_POINTS[ref])[0]), "y": float(to_image(REFERENCE_POINTS[ref])[1])}
               for ref in refs]
     points[4]["x"] += 0.02  # a 2 % of frame-width click error on one point
@@ -124,6 +124,14 @@ def test_calibration_and_movement_api(tmp_path: Path):
     client = TestClient(app)
     token = (tmp_path / ".local" / "engine-token").read_text()
     headers = {"Authorization": f"Bearer {token}"}
+    # The hosted frontend is cross-origin: every method it calls must pass the CORS preflight
+    # (the development proxy is same-origin and would not reveal a missing method).
+    for method in ("GET", "POST", "PATCH", "PUT", "DELETE"):
+        preflight = client.options("/api/videos/v1/calibration", headers={
+            "Origin": "http://localhost:3000", "Access-Control-Request-Method": method,
+            "Access-Control-Request-Headers": "authorization,content-type"})
+        assert preflight.status_code == 200, method
+        assert method in preflight.headers["access-control-allow-methods"]
 
     catalogue = client.get("/api/videos/v1/calibration", headers=headers).json()
     assert catalogue["calibration"] is None and len(catalogue["reference_points"]) == 16
