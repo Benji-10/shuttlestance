@@ -1,14 +1,21 @@
 import { useEffect, useState } from "react";
-import { api, defaultConfig, PairingRequiredError, type Job, type PoseFrame, type ProcessConfig, type Rally, type Track, type VideoMetadata } from "./types";
+import { api, defaultConfig, PairingRequiredError, type ExportMode, type ExportQuality, type ExportRecord, type Job, type PoseFrame, type ProcessConfig, type Rally, type Track, type VideoMetadata } from "./types";
 import VideoStage from "./VideoStage";
 
 type View = "library" | "studio";
 type PairState = { needed: boolean; code: string; error: string; busy: boolean };
+type PreviewRequest = { rallyId: string; token: number };
 
 function formatTime(seconds: number) {
   const mins = Math.floor(seconds / 60);
   const secs = (seconds % 60).toFixed(1).padStart(4, "0");
   return `${mins}:${secs}`;
+}
+
+function formatBytes(bytes: number | null) {
+  if (bytes == null) return "";
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function ConfigFields({ config, onChange, poseOnly = false }: { config: ProcessConfig; onChange: (config: ProcessConfig) => void; poseOnly?: boolean }) {
@@ -45,6 +52,12 @@ export default function App() {
   const [engineOnline, setEngineOnline] = useState<boolean | null>(null);
   const [dragging, setDragging] = useState(false);
   const [editingSettings, setEditingSettings] = useState(false);
+  const [exports, setExports] = useState<ExportRecord[]>([]);
+  const [exportMode, setExportMode] = useState<ExportMode>("merged");
+  const [exportQuality, setExportQuality] = useState<ExportQuality>("accurate");
+  const [exportBusy, setExportBusy] = useState(false);
+  const [includeBusy, setIncludeBusy] = useState<string | null>(null);
+  const [previewRequest, setPreviewRequest] = useState<PreviewRequest | null>(null);
 
   const showError = (error: unknown) => {
     if (error instanceof PairingRequiredError) {
@@ -74,9 +87,10 @@ export default function App() {
 
   const loadOutputs = async (jobId: string) => {
     try {
-      const [trackResult, summaryResult] = await Promise.all([api.tracks(jobId), api.summary(jobId)]);
+      const [trackResult, summaryResult, exportResult] = await Promise.all([api.tracks(jobId), api.summary(jobId), api.exports(jobId)]);
       setTracks(trackResult.tracks);
       setSummary(summaryResult);
+      setExports(exportResult.exports);
       setVisiblePlayers([...new Set(trackResult.tracks.map((track) => track.playerId))].sort((a, b) => a - b));
     } catch (error) { showError(error); }
   };
@@ -89,6 +103,7 @@ export default function App() {
       setRallies([]);
       setTracks([]);
       setPoseCache({});
+      setExports([]);
       setActiveRally(null);
       setSelectedRally(0);
       setView(viewAfter);
@@ -155,6 +170,21 @@ export default function App() {
     return () => { disposed = true; window.clearInterval(interval); };
   }, [job?.id, job?.status]);
 
+  const exportsActive = exports.some((item) => item.status === "queued" || item.status === "running");
+  useEffect(() => {
+    if (!job || !exportsActive) return;
+    let disposed = false;
+    const poll = async () => {
+      try {
+        const result = await api.exports(job.id);
+        if (!disposed) setExports(result.exports);
+      } catch (error) { if (!disposed) showError(error); }
+    };
+    const interval = window.setInterval(poll, 1000);
+    poll();
+    return () => { disposed = true; window.clearInterval(interval); };
+  }, [job?.id, exportsActive]);
+
   useEffect(() => {
     if (!job || !activeRally || poseCache[activeRally.id]) return;
     let cancelled = false;
@@ -201,10 +231,67 @@ export default function App() {
     finally { setBusy(false); }
   };
 
+  const setIncluded = async (rally: Rally, included: boolean) => {
+    if (!job) return;
+    setIncludeBusy(rally.id);
+    try {
+      const result = await api.updateRally(job.id, rally.id, { included });
+      setRallies((current) => current.map((item) => item.id === rally.id ? result.rally : item));
+    } catch (error) { showError(error); }
+    finally { setIncludeBusy(null); }
+  };
+
+  const preview = (rally: Rally) => {
+    setSelectedRally(rally.index);
+    setPreviewRequest({ rallyId: rally.id, token: Date.now() });
+  };
+
+  const startExport = async () => {
+    if (!job) return;
+    setExportBusy(true);
+    setNotice("");
+    try {
+      const result = await api.createExport(job.id, { mode: exportMode, quality: exportQuality });
+      setExports((current) => [result.export, ...current]);
+      setNotice("Export queued. Footage is cut locally from the preserved original.");
+    } catch (error) { showError(error); }
+    finally { setExportBusy(false); }
+  };
+
+  const exportAction = async (item: ExportRecord, action: "cancel" | "resume" | "delete") => {
+    try {
+      if (action === "delete") {
+        await api.deleteExport(item.id);
+        setExports((current) => current.filter((entry) => entry.id !== item.id));
+      } else {
+        const result = action === "cancel" ? await api.cancelExport(item.id) : await api.resumeExport(item.id);
+        setExports((current) => current.map((entry) => entry.id === item.id ? result.export : entry));
+      }
+    } catch (error) { showError(error); }
+  };
+
+  const downloadExport = async (item: ExportRecord) => {
+    try {
+      const url = await api.exportDownloadUrl(item.id);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = item.filename || "export";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+    } catch (error) { showError(error); }
+  };
+
   if (view === "studio" && video && job) {
     const activePoses = activeRally ? poseCache[activeRally.id] || [] : [];
     const completed = job.status === "completed";
     const selected = rallies[selectedRally];
+    const includedRallies = rallies.filter((rally) => rally.included !== false);
+    const includedDuration = includedRallies.reduce((sum, rally) => sum + rally.end_ts - rally.start_ts, 0);
+    const removedBetween = includedRallies.length
+      ? Math.max(...includedRallies.map((rally) => rally.end_ts)) - Math.min(...includedRallies.map((rally) => rally.start_ts)) - includedDuration
+      : 0;
+    const exportActive = exports.some((item) => item.status === "queued" || item.status === "running");
     return <div className="app studio-app">
       <header className="topbar">
         <button className="brand" onClick={() => { setView("library"); refreshVideos(); }}><span className="brand-mark">S</span><span>ShuttleStance</span></button>
@@ -229,17 +316,23 @@ export default function App() {
           <p className="small muted">Models and footage are processed on this computer. No video is uploaded to Neon or cloud object storage.</p>
         </div>}
         <div className="analysis-layout">
-          <VideoStage video={video} job={job} rallies={rallies} tracks={tracks} poses={activePoses} visiblePlayers={visiblePlayers} onVisiblePlayers={setVisiblePlayers} onActiveRally={setActiveRally} onTime={() => undefined} />
+          <VideoStage video={video} job={job} rallies={rallies} tracks={tracks} poses={activePoses} visiblePlayers={visiblePlayers} onVisiblePlayers={setVisiblePlayers} onActiveRally={setActiveRally} onTime={() => undefined} previewRequest={previewRequest} />
           <aside className="analysis-sidebar">
             <section className="panel">
               <div className="panel-title"><div><div className="eyebrow">RALLY CANDIDATES</div><h3>{rallies.length || "—"}</h3></div><span className="subtle-badge">Review required</span></div>
               <p className="small muted">Activity-based intervals, not shuttle/contact detection. Correct or confirm boundaries before relying on them.</p>
               <div className="rally-list">
-                {rallies.map((rally) => <button key={rally.id} className={`rally-card ${selectedRally === rally.index ? "selected" : ""}`} onClick={() => setSelectedRally(rally.index)}>
-                  <span className="rally-number">{String(rally.index + 1).padStart(2, "0")}</span>
-                  <span><b>{rally.start_ts.toFixed(2)}–{rally.end_ts.toFixed(2)}s</b><small>{(rally.end_ts - rally.start_ts).toFixed(1)}s · {rally.review_status || "candidate"} · pose {rally.pose_status}</small></span>
-                  <span className="confidence-mini"><i style={{ width: `${rally.confidence * 100}%` }} /></span>
-                </button>)}
+                {rallies.map((rally) => <div key={rally.id} className={`rally-item ${selectedRally === rally.index ? "selected" : ""} ${rally.included === false ? "excluded" : ""}`}>
+                  <button className="rally-card" onClick={() => setSelectedRally(rally.index)}>
+                    <span className="rally-number">{String(rally.index + 1).padStart(2, "0")}</span>
+                    <span><b>{rally.start_ts.toFixed(2)}–{rally.end_ts.toFixed(2)}s</b><small>{(rally.end_ts - rally.start_ts).toFixed(1)}s · {rally.review_status || "candidate"} · pose {rally.pose_status}</small></span>
+                    <span className="confidence-mini"><i style={{ width: `${rally.confidence * 100}%` }} /></span>
+                  </button>
+                  {completed && <div className="rally-item-actions">
+                    <label className="include-toggle" title={rally.included === false ? "Excluded from export" : "Included in export"}><input type="checkbox" aria-label={`Include rally ${rally.index + 1} in export`} checked={rally.included !== false} disabled={includeBusy === rally.id} onChange={(event) => setIncluded(rally, event.target.checked)} /><span>Export</span></label>
+                    <button className="text-button" onClick={() => preview(rally)}>Preview</button>
+                  </div>}
+                </div>)}
                 {!rallies.length && <p className="small muted">{job.status === "completed" ? "No candidate intervals stored." : "Candidates will appear after full-video tracking."}</p>}
               </div>
               {selected && completed && <div className="rally-editor">
@@ -250,6 +343,39 @@ export default function App() {
                 {selected.original_start_ts != null && <p className="small muted">Original detection: {selected.original_start_ts.toFixed(2)}–{selected.original_end_ts?.toFixed(2)}s</p>}
               </div>}
             </section>
+            {completed && <section className="panel export-panel">
+              <div className="panel-title"><div><div className="eyebrow">RALLY EXPORT</div><h3>{includedRallies.length} of {rallies.length} included</h3></div><span className="subtle-badge">{exportQuality === "accurate" ? "Exact cuts" : "Keyframe cuts"}</span></div>
+              <p className="small muted export-summary">{includedRallies.length ? <><b>{includedDuration.toFixed(1)} s</b> of play{includedRallies.length > 1 ? <> · <b>{removedBetween.toFixed(1)} s</b> between rallies removed</> : null}. </> : "Tick at least one rally to export. "}Clips are cut locally from the preserved original.</p>
+              <div className="export-controls">
+                <label><span>Output</span><select aria-label="Export output" value={exportMode} onChange={(event) => setExportMode(event.target.value as ExportMode)}><option value="merged">One merged clip (MP4)</option><option value="individual">One file per rally (ZIP + manifest)</option></select></label>
+                <label><span>Quality</span><select aria-label="Export quality" value={exportQuality} onChange={(event) => setExportQuality(event.target.value as ExportQuality)}><option value="accurate">Accurate — re-encoded, exact boundaries</option><option value="fast">Fast — stream copy, starts on keyframes</option></select></label>
+                <button className="button primary" onClick={startExport} disabled={exportBusy || exportActive || !includedRallies.length}>{exportBusy ? "Queueing…" : "Export rallies"}</button>
+              </div>
+              {exports.length > 0 && <div className="export-list">
+                {exports.map((item) => <div key={item.id} className={`export-item ${item.status}`}>
+                  <div className="export-row">
+                    <div className="export-info">
+                      <b>{item.filename || `${item.mode === "merged" ? "Merged clip" : "Per-rally ZIP"} · ${item.quality}`}</b>
+                      <small>{item.status === "completed" ? `${formatBytes(item.output_size)} · ${item.output_duration?.toFixed(2)} s` : item.message || item.status}</small>
+                      {item.status === "completed" && item.intervals && (() => {
+                        const expansion = item.intervals.reduce((sum, segment) => sum + (segment.exported_end_ts - segment.exported_start_ts) - (segment.requested_end_ts - segment.requested_start_ts), 0);
+                        return expansion > 0.05 ? <small className="warning-text">Includes {expansion.toFixed(1)} s outside the rally boundaries (stream copy can only start on a keyframe).</small> : null;
+                      })()}
+                      {item.stale && <small className="warning-text">Rally boundaries changed after this export was created.</small>}
+                      {item.error && <small className="error-details">{item.error}</small>}
+                    </div>
+                    <div className="export-actions">
+                      {item.status === "completed" && <button className="button secondary" onClick={() => downloadExport(item)}>Download</button>}
+                      {(item.status === "queued" || item.status === "running") && <button className="button secondary" onClick={() => exportAction(item, "cancel")}>Cancel</button>}
+                      {(item.status === "failed" || item.status === "cancelled") && <button className="button secondary" onClick={() => exportAction(item, "resume")}>Retry</button>}
+                      {!(item.status === "queued" || item.status === "running") && <button className="text-button" onClick={() => exportAction(item, "delete")}>Delete</button>}
+                    </div>
+                  </div>
+                  {(item.status === "queued" || item.status === "running") && <div className="progress-track"><span style={{ width: `${item.progress * 100}%` }} /></div>}
+                  {item.status === "completed" && item.intervals && <details className="export-intervals"><summary>Exported intervals ({item.intervals.length})</summary>{item.intervals.map((segment) => <p key={segment.rally_id} className="small muted">Rally {segment.index + 1}: requested {segment.requested_start_ts.toFixed(2)}–{segment.requested_end_ts.toFixed(2)} s · exported {segment.exported_start_ts.toFixed(2)}–{segment.exported_end_ts.toFixed(2)} s{segment.file ? ` · ${segment.file}` : ""}</p>)}</details>}
+                </div>)}
+              </div>}
+            </section>}
             <section className="panel processing-panel">
               <div className="panel-title"><div><div className="eyebrow">PROCESSING</div><h3>Run settings</h3></div><span className={`run-state ${job.status}`}>{job.status}</span></div>
               {!completed && !["running", "queued"].includes(job.status) && <ConfigFields config={config} onChange={(value) => { setConfig(value); setNotice("Settings saved for the next processing run."); }} />}

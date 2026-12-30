@@ -31,6 +31,46 @@ export type Rally = {
   review_status?: "candidate" | "confirmed" | "corrected";
   original_start_ts?: number | null;
   original_end_ts?: number | null;
+  included?: boolean;
+};
+
+export type ExportSegment = {
+  rally_id: string;
+  index: number;
+  review_status: string;
+  confidence: number;
+  boundary_confidence: number;
+  requested_start_ts: number;
+  requested_end_ts: number;
+  exported_start_ts: number;
+  exported_end_ts: number;
+  file: string | null;
+};
+
+export type ExportMode = "merged" | "individual";
+export type ExportQuality = "accurate" | "fast";
+
+export type ExportRecord = {
+  id: string;
+  job_id: string;
+  video_id: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  mode: ExportMode;
+  quality: ExportQuality;
+  rally_ids: string[];
+  intervals: ExportSegment[] | null;
+  progress: number;
+  message: string | null;
+  error: string | null;
+  output_path: string | null;
+  output_size: number | null;
+  output_duration: number | null;
+  filename: string | null;
+  sha256: string | null;
+  created_at: number;
+  updated_at: number;
+  completed_at: number | null;
+  stale: boolean;
 };
 
 export type Job = {
@@ -180,10 +220,38 @@ export class EngineClient {
     return this.request<{ job: Job; rallies: Rally[] }>(`/api/jobs/${id}`);
   }
 
-  updateRally(jobId: string, rallyId: string, change: { start_ts?: number; end_ts?: number; confirm?: boolean }) {
+  updateRally(jobId: string, rallyId: string, change: { start_ts?: number; end_ts?: number; confirm?: boolean; included?: boolean }) {
     return this.request<{ job: Job; rally: Rally }>(`/api/jobs/${jobId}/rallies/${rallyId}`, {
       method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(change),
     });
+  }
+
+  createExport(jobId: string, body: { mode: ExportMode; quality: ExportQuality; rally_ids?: string[] }) {
+    return this.request<{ export: ExportRecord }>(`/api/jobs/${jobId}/exports`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+  }
+
+  exports(jobId: string) {
+    return this.request<{ exports: ExportRecord[] }>(`/api/jobs/${jobId}/exports`);
+  }
+
+  cancelExport(id: string) {
+    return this.request<{ export: ExportRecord }>(`/api/exports/${id}/cancel`, { method: "POST" });
+  }
+
+  resumeExport(id: string) {
+    return this.request<{ export: ExportRecord }>(`/api/exports/${id}/resume`, { method: "POST" });
+  }
+
+  deleteExport(id: string) {
+    return this.request<{ deleted: string }>(`/api/exports/${id}`, { method: "DELETE" });
+  }
+
+  async exportDownloadUrl(id: string) {
+    if (!engineUrl) return `/api/exports/${id}/download`;
+    const { ticket } = await this.request<{ ticket: string }>(`/api/exports/${id}/ticket`, { method: "POST" });
+    return `${engineUrl}/api/exports/${id}/download?ticket=${encodeURIComponent(ticket)}`;
   }
 
   cancel(id: string) {
