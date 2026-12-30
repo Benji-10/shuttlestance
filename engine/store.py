@@ -58,9 +58,32 @@ CREATE TABLE IF NOT EXISTS rallies (
     review_status TEXT NOT NULL DEFAULT 'candidate',
     original_start_ts REAL,
     original_end_ts REAL,
+    included INTEGER NOT NULL DEFAULT 1,
     UNIQUE(job_id, rally_index)
 );
 CREATE INDEX IF NOT EXISTS jobs_video_idx ON jobs(video_id);
+CREATE TABLE IF NOT EXISTS exports (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    video_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    quality TEXT NOT NULL,
+    rally_ids_json TEXT NOT NULL,
+    intervals_json TEXT,
+    progress REAL NOT NULL DEFAULT 0,
+    message TEXT,
+    error TEXT,
+    output_path TEXT,
+    output_size INTEGER,
+    output_duration REAL,
+    filename TEXT,
+    sha256 TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    completed_at REAL
+);
+CREATE INDEX IF NOT EXISTS exports_video_idx ON exports(video_id);
 """
 
 
@@ -82,6 +105,8 @@ class Store:
             self.db.execute("ALTER TABLE rallies ADD COLUMN original_start_ts REAL")
         if "original_end_ts" not in columns:
             self.db.execute("ALTER TABLE rallies ADD COLUMN original_end_ts REAL")
+        if "included" not in columns:
+            self.db.execute("ALTER TABLE rallies ADD COLUMN included INTEGER NOT NULL DEFAULT 1")
         self.db.commit()
 
     def close(self) -> None:
@@ -123,18 +148,23 @@ class Store:
         self.execute(f"UPDATE jobs SET {assignments} WHERE id=?", (*fields.values(), job_id))
 
     def set_rallies(self, job_id: str, rallies: list[dict[str, Any]]) -> None:
+        # Inclusion choices survive a rally refresh when the rally identity does.
+        previous = {row["id"]: bool(row["included"]) for row in self.db.execute(
+            "SELECT id, included FROM rallies WHERE job_id=?", (job_id,)
+        ).fetchall()}
         self.execute("DELETE FROM rallies WHERE job_id=?", (job_id,))
         self.db.executemany(
             """INSERT INTO rallies(id,job_id,rally_index,start_ts,end_ts,pose_start_ts,
                pose_end_ts,confidence,boundary_confidence,evidence_json,pose_status,
-               review_status,original_start_ts,original_end_ts)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               review_status,original_start_ts,original_end_ts,included)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             [
                 (
                     r["id"], job_id, r["index"], r["start_ts"], r["end_ts"],
                     r["pose_start_ts"], r["pose_end_ts"], r["confidence"],
                     r["boundary_confidence"], json.dumps(r["evidence"]), r["pose_status"],
                     r.get("review_status", "candidate"), r.get("original_start_ts"), r.get("original_end_ts"),
+                    int(previous.get(r["id"], r.get("included", True))),
                 )
                 for r in rallies
             ],
@@ -150,8 +180,60 @@ class Store:
             item = dict(row)
             item["index"] = item.pop("rally_index")
             item["evidence"] = json.loads(item.pop("evidence_json"))
+            item["included"] = bool(item["included"])
             result.append(item)
         return result
+
+    def create_export(self, export_id: str, job_id: str, video_id: str, mode: str, quality: str,
+                      rally_ids: list[str]) -> dict[str, Any]:
+        now = time.time()
+        self.execute(
+            """INSERT INTO exports(id,job_id,video_id,status,mode,quality,rally_ids_json,progress,
+               message,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (export_id, job_id, video_id, "queued", mode, quality, json.dumps(rally_ids), 0,
+             "Waiting for the export worker", now, now),
+        )
+        return self.export(export_id)
+
+    @staticmethod
+    def _public_export(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["rally_ids"] = json.loads(item.pop("rally_ids_json"))
+        intervals = item.pop("intervals_json")
+        item["intervals"] = json.loads(intervals) if intervals else None
+        return item
+
+    def export(self, export_id: str) -> dict[str, Any] | None:
+        row = self.db.execute("SELECT * FROM exports WHERE id=?", (export_id,)).fetchone()
+        return self._public_export(row) if row else None
+
+    def update_export(self, export_id: str, **fields: Any) -> None:
+        if not fields:
+            return
+        fields["updated_at"] = time.time()
+        assignments = ",".join(f"{key}=?" for key in fields)
+        self.execute(f"UPDATE exports SET {assignments} WHERE id=?", (*fields.values(), export_id))
+
+    def list_exports(self, job_id: str) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            "SELECT * FROM exports WHERE job_id=? ORDER BY created_at DESC", (job_id,)
+        ).fetchall()
+        return [self._public_export(row) for row in rows]
+
+    def exports_for_video(self, video_id: str) -> list[dict[str, Any]]:
+        rows = self.db.execute("SELECT * FROM exports WHERE video_id=?", (video_id,)).fetchall()
+        return [self._public_export(row) for row in rows]
+
+    def delete_export(self, export_id: str) -> None:
+        self.execute("DELETE FROM exports WHERE id=?", (export_id,))
+
+    def recover_interrupted_exports(self) -> None:
+        self.execute(
+            "UPDATE exports SET status='queued', progress=0, message='Resuming interrupted export', "
+            "error=NULL, updated_at=? WHERE status='running'",
+            (time.time(),),
+        )
 
     def recover_interrupted_jobs(self) -> None:
         self.execute(
