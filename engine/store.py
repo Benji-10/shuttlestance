@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS rallies (
     pose_start_ts REAL NOT NULL,
     pose_end_ts REAL NOT NULL,
     confidence REAL NOT NULL,
-    boundary_confidence TEXT NOT NULL,
+    boundary_confidence REAL NOT NULL,
     evidence_json TEXT NOT NULL,
     pose_status TEXT NOT NULL,
     shuttle_status TEXT NOT NULL DEFAULT 'pending',
