@@ -15,6 +15,15 @@ type Props = {
   onTime: (time: number) => void;
   /** Ask the stage to jump to a rally's start (with a short lead-in) and play it. */
   previewRequest?: { rallyId: string; token: number } | null;
+  /** Ask the stage to show a specific time and stay paused (used for court calibration). */
+  seekRequest?: { time: number; token: number } | null;
+  /** Court lines in normalised image coordinates (the last polyline is the net). */
+  courtLines?: number[][][];
+  /** Calibration markers in normalised image coordinates. */
+  markers?: { x: number; y: number; label: string }[];
+  /** When true, canvas clicks report positions for court calibration instead of selecting joints. */
+  pickMode?: boolean;
+  onPick?: (x: number, y: number) => void;
 };
 
 function playerColor(id: number, ids: number[]) {
@@ -22,13 +31,14 @@ function playerColor(id: number, ids: number[]) {
   return palette[index >= 0 ? index % palette.length : id % palette.length];
 }
 
-export default function VideoStage({ video, job, rallies, tracks, poses, visiblePlayers, onVisiblePlayers, onActiveRally, onTime, previewRequest }: Props) {
+export default function VideoStage({ video, job, rallies, tracks, poses, visiblePlayers, onVisiblePlayers, onActiveRally, onTime, previewRequest, seekRequest, courtLines, markers, pickMode, onPick }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [time, setTime] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [showSkeleton, setShowSkeleton] = useState(true);
   const [showBoxes, setShowBoxes] = useState(true);
+  const [showCourt, setShowCourt] = useState(true);
   const [selectedPlayer, setSelectedPlayer] = useState<number | null>(null);
   const [selectedJoint, setSelectedJoint] = useState<number | null>(null);
   const [mediaError, setMediaError] = useState("");
@@ -135,13 +145,48 @@ export default function VideoStage({ video, job, rallies, tracks, poses, visible
               ctx.globalAlpha = 1;
             }
           }
+          if (showCourt && courtLines) {
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = "rgba(201, 247, 90, 0.95)";
+            ctx.shadowColor = "rgba(0, 0, 0, 0.8)";
+            ctx.shadowBlur = 3;
+            courtLines.forEach((line, index) => {
+              if (line.length < 2) return;
+              ctx.setLineDash(index === courtLines.length - 1 ? [6, 6] : []);
+              ctx.beginPath();
+              ctx.moveTo(line[0][0] * rect.width, line[0][1] * rect.height);
+              for (const [x, y] of line.slice(1)) ctx.lineTo(x * rect.width, y * rect.height);
+              ctx.stroke();
+            });
+            ctx.setLineDash([]);
+            ctx.shadowBlur = 0;
+          }
+          if (showCourt) {
+            for (const marker of markers || []) {
+              ctx.beginPath();
+              ctx.arc(marker.x * rect.width, marker.y * rect.height, 5, 0, Math.PI * 2);
+              ctx.fillStyle = "#ffffff";
+              ctx.fill();
+              ctx.lineWidth = 2;
+              ctx.strokeStyle = "#0b1213";
+              ctx.stroke();
+              ctx.font = "600 10px Inter, system-ui, sans-serif";
+              const label = marker.label;
+              const textWidth = ctx.measureText(label).width;
+              const left = Math.min(Math.max(marker.x * rect.width + 8, 2), rect.width - textWidth - 4);
+              ctx.fillStyle = "rgba(11, 18, 19, 0.85)";
+              ctx.fillRect(left - 3, marker.y * rect.height - 16, textWidth + 6, 14);
+              ctx.fillStyle = "#edf3ed";
+              ctx.fillText(label, left, marker.y * rect.height - 5);
+            }
+          }
         }
       }
       animation = requestAnimationFrame(draw);
     };
     animation = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(animation);
-  }, [tracks, poses, visiblePlayers, showSkeleton, showBoxes, selectedPlayer, selectedJoint, config.pose_fps]);
+  }, [tracks, poses, visiblePlayers, showSkeleton, showBoxes, showCourt, courtLines, markers, selectedPlayer, selectedJoint, config.pose_fps]);
 
   const rallyAt = (timestamp: number) => rallies.find((rally) => timestamp >= rally.pose_start_ts && timestamp <= rally.pose_end_ts) || null;
 
@@ -186,10 +231,22 @@ export default function VideoStage({ video, job, rallies, tracks, poses, visible
     });
   }, [previewRequest?.token]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  useEffect(() => {
+    if (!seekRequest) return;
+    const element = videoRef.current;
+    if (!element) return;
+    element.pause();
+    seek(seekRequest.time);
+  }, [seekRequest?.token]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const clickCanvas = (event: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
     const x = (event.clientX - rect.left) / rect.width;
     const y = (event.clientY - rect.top) / rect.height;
+    if (pickMode) {
+      if (x >= 0 && x <= 1 && y >= 0 && y <= 1) onPick?.(x, y);
+      return;
+    }
     let best: { player: number; joint: number; distance: number } = { player: -1, joint: -1, distance: Number.POSITIVE_INFINITY };
     for (const pose of poses) {
       if (Math.abs(pose.timestamp - timeRef.current) > 0.12) continue;
@@ -247,6 +304,7 @@ export default function VideoStage({ video, job, rallies, tracks, poses, visible
       <div className="overlay-controls">
         <label className="check-chip"><input type="checkbox" checked={showSkeleton} onChange={(event) => setShowSkeleton(event.target.checked)} /> Skeleton</label>
         <label className="check-chip"><input type="checkbox" checked={showBoxes} onChange={(event) => setShowBoxes(event.target.checked)} /> Player boxes</label>
+        {(courtLines || markers?.length) ? <label className="check-chip"><input type="checkbox" checked={showCourt} onChange={(event) => setShowCourt(event.target.checked)} /> Court</label> : null}
         <span className="control-divider" />
         <span className="tiny-label">Show</span>
         {playerIds.map((id) => <label className="player-check" key={id} style={{ "--player": playerColor(id, playerIds) } as React.CSSProperties}><input type="checkbox" checked={visiblePlayers.includes(id)} onChange={(event) => onVisiblePlayers(event.target.checked ? [...visiblePlayers, id] : visiblePlayers.filter((value) => value !== id))} /><span>P{id}</span></label>)}
