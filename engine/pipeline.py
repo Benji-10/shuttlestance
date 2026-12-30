@@ -14,6 +14,7 @@ from scipy.optimize import linear_sum_assignment
 
 from . import DEFAULT_CONFIG, KEYPOINT_NAMES, MODEL_NAME, PIPELINE_VERSION
 from .media import VideoReader, extract_frame_timestamps
+from .shuttle import ShuttleTracker, shuttle_report
 
 PERSON_MODEL = "yolov8n.pt"
 POSE_MODEL = "yolov8n-pose.pt"
@@ -232,6 +233,10 @@ class Pipeline:
                 rallies = self._make_rallies(job_id, tracks_path, timestamps, config)
             self.store.update_job(job_id, stage="pose", progress=0.44, message="Preparing pose estimation")
             self._poses(job_id, video, timestamps, rallies, job_dir, config, models)
+            if config.get("shuttle_tracking", True):
+                self._shuttle(job_id, video, timestamps, rallies, job_dir, config)
+            else:
+                self.store.execute("UPDATE rallies SET shuttle_status='skipped' WHERE job_id=? AND shuttle_status='pending'", (job_id,))
             summary_path = job_dir / "pose_summary.json"
             summary = json.loads(summary_path.read_text()) if summary_path.exists() else {}
             model_names = f"{PERSON_MODEL}+{POSE_MODEL}"
@@ -558,7 +563,7 @@ class Pipeline:
                 r["pose_end_ts"] - r["pose_start_ts"] for r in pending[:current + 1]
             )
             self.store.update_job(
-                job_id, stage="pose", progress=min(0.96, 0.45 + 0.51 * processed_duration / total_duration),
+                job_id, stage="pose", progress=min(0.85, 0.45 + 0.40 * processed_duration / total_duration),
                 message=f"Pose checkpoint saved — candidate {rally['index'] +1}/{len(rallies)} ({processed} frames)",
             )
             current += 1
@@ -658,6 +663,68 @@ class Pipeline:
             "coordinate_space": "normalised original decoded frame (x/right, y/down)",
             "note": "Pose is sampled only in buffered candidate intervals; gaps outside them are intentional.",
         })
+
+    def _shuttle(self, job_id: str, video, timestamps: np.ndarray, rallies: list[dict], job_dir: Path, config) -> None:
+        """Track shuttle flights at full frame rate inside each buffered rally interval, one checkpoint per rally."""
+        pending = [r for r in rallies if r["shuttle_status"] == "pending"]
+        if not pending:
+            return
+        self.store.update_job(job_id, stage="shuttle", progress=0.86, message="Tracking the shuttle at full frame rate")
+        with np.load(job_dir / "lightweight.npz") as data:
+            light_ts = data["timestamps"]
+            raw_boxes = data["boxes"] if "boxes" in data else data["player_boxes"]
+            player_boxes = data["player_boxes"]
+        width, height = int(video["width"]), int(video["height"])
+        frame_rate = float(video["average_fps"]) or 30.0
+        pending.sort(key=lambda item: item["pose_start_ts"])
+        total_duration = sum(r["pose_end_ts"] - r["pose_start_ts"] for r in pending) or 1.0
+        done_duration = 0.0
+        current = 0
+        tracker: ShuttleTracker | None = None
+        reader = VideoReader(self.data_root / video["source_path"], timestamps)
+
+        def finish_rally() -> None:
+            nonlocal current, tracker, done_duration
+            if tracker is None or current >= len(pending):
+                current += 1
+                tracker = None
+                return
+            rally = pending[current]
+            result = tracker.finish()
+            report = shuttle_report(result["flights"], player_boxes, light_ts, frame_rate)
+            report.update({
+                "rally_id": rally["id"], "index": rally["index"],
+                "discarded_short": result["discarded_short"], "discarded_near_body": result["discarded_near_body"],
+                "frame_rate": frame_rate, "interval": [rally["pose_start_ts"], rally["pose_end_ts"]],
+            })
+            _atomic_json(job_dir / f"shuttle_{rally['id']}.json", report)
+            self.store.execute("UPDATE rallies SET shuttle_status='completed' WHERE id=?", (rally["id"],))
+            done_duration += rally["pose_end_ts"] - rally["pose_start_ts"]
+            self.store.update_job(
+                job_id, stage="shuttle", progress=min(0.96, 0.86 + 0.10 * done_duration / total_duration),
+                message=f"Shuttle checkpoint saved — candidate {rally['index'] + 1}/{len(rallies)} "
+                        f"({len(report['flights'])} flights, {len(report['contacts'])} contacts)",
+            )
+            current += 1
+            tracker = None
+
+        try:
+            for _, timestamp, frame in reader.read():
+                self._check_cancel(job_id)
+                while current < len(pending) and timestamp > pending[current]["pose_end_ts"] + 1e-6:
+                    finish_rally()
+                if current >= len(pending):
+                    break
+                rally = pending[current]
+                if timestamp < rally["pose_start_ts"] - 1e-6:
+                    continue
+                if tracker is None:
+                    tracker = ShuttleTracker(width, height, raw_boxes, light_ts, frame_rate)
+                tracker.step(frame, float(timestamp))
+            while current < len(pending):
+                finish_rally()
+        finally:
+            reader.release()
 
     def _save_pose_checkpoint(
         self, job_dir: Path, rally: dict, timestamps: np.ndarray, player_ids: np.ndarray,
