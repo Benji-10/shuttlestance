@@ -63,16 +63,19 @@ Only the static frontend is public. Do not expose the engine port publicly. Each
 - **2D pose:** YOLOv8n-pose in buffered candidate intervals; 17 COCO joints, normalised coordinates, detection/joint confidence, missing values, bounded interpolation and temporal median filtering. Raw and display values are separate.
 - **Rally review:** motion/activity candidates with configurable buffers. Users can confirm or correct boundaries. Corrections preserve original detector values and invalidate only the affected pose checkpoint.
 - **Playback:** play/pause, seek/scrub, approximate frame stepping, player boxes, skeleton overlays, player visibility and joint inspection.
+- **Court calibration:** mark line intersections on any frame (the four back-line corners are the minimum; service-line intersections improve the fit and show how well it matches). The engine fits an image→court homography, reports the fit error per point and as an RMS value, draws the projected court lines over the video, and stores the calibration with the video. Nothing about the court needs to be known in advance.
+- **Movement statistics:** for a completed job with a calibration, each player's tracked ground point is mapped to court metres and summarised for the whole tracked span or one rally: distance, mean and peak speed, time in the front/mid/rear court areas, mean distance from the base position and a top-down path map. It uses the existing tracking; no re-processing is needed.
 - **Rally export:** include or exclude reviewed rallies, then export one merged MP4 or one file per rally in a ZIP with a provenance manifest. **Accurate** quality re-encodes (libx264 CRF 18 / AAC) and cuts on the exact requested presentation timestamps. **Fast** quality stream-copies: each clip starts at the preceding keyframe and may include extra footage, which the application reports. Exports record progress, can be cancelled, retried and deleted, are flagged when rally boundaries change afterwards, and never modify the original.
 - **Reliability:** progress, cancellation, resume, per-rally checkpoints, pose-only reprocessing, CPU fallback, automatic CUDA selection when supported, and model/pipeline hashes.
 
-Rally candidates are not serve, contact, fault or shuttle detections. Confidence describes activity separation, not correctness. No shot classification, tactical analysis, professional comparison, court calibration, 3D reconstruction, AI coaching or cloud synchronisation is claimed.
+Rally candidates are not serve, contact, fault or shuttle detections. Confidence describes activity separation, not correctness. Movement statistics inherit the accuracy of the tracking boxes, the court calibration and the assumption that the camera does not move during the clip; they are distances travelled by the tracked ground point, not footwork. No shot classification, tactical analysis, professional comparison, 3D reconstruction, AI coaching or cloud synchronisation is claimed.
 
 ## Storage and data schemas
 
 - `~/.shuttlestance/shuttlestance.sqlite3` (or the legacy `rallyscope.sqlite3`): videos, jobs, configurations, rally metadata (including the export include/exclude choice) and export records.
 - `videos/<persistent-id>/original.*`: untouched source footage.
 - `videos/<id>/frame_timestamps.npy`: FFprobe presentation timestamps.
+- `videos/<id>/calibration.json`: the court calibration (frame timestamp, clicked points, homography and fit error) in normalised image coordinates, so it stays valid at any display size.
 - `jobs/<job-id>/lightweight.npz`: compressed raw tracks, stabilised player boxes, motion and speed samples.
 - `jobs/<job-id>/pose_<rally-id>.npz`: compressed pose sequences with `timestamps`, `player_ids`, `detection_conf`, `boxes`, `raw_keypoints`, `keypoints`, `states` and `keypoint_names`.
 - `exports/<export-id>/`: cut segments, the output file (`output.mp4` or `output.zip`) and `manifest.json` with the job, video hash, requested and measured intervals, review status, pipeline version and output SHA-256.

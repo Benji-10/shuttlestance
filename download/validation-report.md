@@ -1,12 +1,12 @@
 # Milestone validation report
 
-Date: 2026-12-31 (milestone 1 results from 2026-12-29; rally export added 2026-12-31)
+Date: 2026-12-31 (milestone 1 results from 2026-12-29; rally export, court calibration and movement statistics added 2026-12-31)
 
 ## Result
 
-The local end-to-end workflow is functional: MP4 import, FFprobe metadata, full-video player tracking, candidate active-play detection, buffered 2D pose estimation, persistent storage, synchronised skeleton playback and rally clip export.
+The local end-to-end workflow is functional: MP4 import, FFprobe metadata, full-video player tracking, candidate active-play detection, buffered 2D pose estimation, persistent storage, synchronised skeleton playback, court calibration, per-player movement statistics and rally clip export.
 
-The application was checked in a live browser, including import through the file picker, seeking to 12.5 seconds, playback, per-player visibility, joint inspection, reopening after engine/browser restarts, rally include/exclude, rally preview and export with download.
+The application was checked in a live browser, including import through the file picker, seeking to 12.5 seconds, playback, per-player visibility, joint inspection, reopening after engine/browser restarts, marking court intersections by clicking on the video, rally include/exclude, rally preview and export with download.
 
 ## Models and dependencies
 
@@ -32,7 +32,7 @@ Nano pose was retained for CPU practicality. On two difficult frames, nano infer
 
 ## Checks passed
 
-- `npm test`: **15 passed**. Tests cover conservative rally fallback, candidate generation, interpolation and missing joints, timestamp injection, identity-switch stabilisation, SQLite persistence/recovery, API authentication/origin pairing, manual rally correction, export cut accuracy, keyframe alignment, stream-copy A/V sync, export cancellation/failure recording and export API behaviour (selection, tickets, staleness, deletion).
+- `npm test`: **19 passed**. Tests cover conservative rally fallback, candidate generation, interpolation and missing joints, timestamp injection, identity-switch stabilisation, SQLite persistence/recovery, API authentication/origin pairing, manual rally correction, export cut accuracy, keyframe alignment, stream-copy A/V sync, export cancellation/failure recording, export API behaviour (selection, tickets, staleness, deletion), homography recovery on a synthetic oblique camera, rejection of invalid calibration input, movement distance/speed/zone statistics on a synthetic path and the calibration API lifecycle (save, read, delete, movement refusal before calibration).
 - `npm run build`: TypeScript and production Vite build passed.
 - Preview check: port 3000 returned HTTP 200 and `status: ready`.
 - At pose timestamp 3.166667 seconds, both skeletons aligned with the original frame at presentation timestamp 3.166667 seconds.
@@ -61,6 +61,33 @@ Real clip (same 14.2 s, 1280×720, 30 fps footage as above, rally corrected to 2
 - Cancel-before-start, retry, delete, ticket download (correct `Content-Disposition` attachment filename, 2,499,005 bytes), refusal to export while the job is re-processing (409) and "stale" marking after a later boundary change were all exercised through the API and the browser.
 - Interrupting the engine during a pose refresh and restarting it recovered the job (attempt 3) and completed it.
 
+## Court calibration and movement test
+
+Geometry: a doubles court 13.40 × 6.10 m, short service lines 1.98 m from the net, doubles long service lines 0.76 m from the back boundary lines, with 16 clickable line intersections. Coordinates are metres, with the origin at one back-line corner.
+
+Real clip (same footage, frame at 3.00 s):
+
+- The painted lines were first located from the pixels (`scripts/measure_court_lines.py`), and their 16 intersections were saved as the calibration. The projected court lines drawn over the video coincide with the painted lines on both halves, and the dashed net line passes through the net-post bases.
+- **16-point fit: 1.6 cm RMS, 3.3 cm largest single-point error.** The application labels a fit below 3 cm "Good fit", 3–10 cm "Check the overlay" and above 10 cm "Poor fit — re-mark the points".
+- Lines not used in the fit land where the rules put them: the singles sidelines project to 0.47 m and 5.63 m (regulation 0.46 m and 5.64 m) and the base of the net to 6.66 m (net line at 6.70 m).
+- A fit using only the four back-line corners, the minimum input, predicts all twelve service-line intersections to within 4 cm.
+- An earlier attempt that used the wall/floor edge as the far back line gave a 99.7 cm fit, which the "Poor fit" label flagged. A corner click aimed 4 pixels away from the measured intersection produced a 5 cm error on that point, shown in the per-point list.
+- Clicking on the video in the browser registered a corner within 1 display pixel of its measured position. "Fit court", "Adjust points" and "Remove" worked; after removal the movement panel shows a placeholder explaining that calibration is needed.
+
+Movement from the existing 6 fps tracking (86 and 84 samples, 0.00–14.17 s), with no re-processing:
+
+| Span | Player 1 | Player 2 |
+| --- | --- | --- |
+| Whole tracked span: distance | 21.5 m | 23.7 m |
+| mean / peak speed | 1.52 / 4.07 m/s | 1.76 / 3.84 m/s |
+| time by area | mid 84%, rear 13%, off court 4% | mid 94%, front 6% |
+| unobserved (tracking gaps) | 0.0 s | 0.7 s |
+| Rally 1 (2.50–14.00 s): distance | 19.2 m | 21.0 m |
+
+- An independent recomputation from the raw tracking boxes without smoothing gives 26.7 m and 27.4 m; the 3-sample smoothing removes 14–19% of jitter path, so the reported distances are the lower, conservative figures. Smoothed positions differ from raw positions by a median of 8–10 cm (at most 46 cm at direction changes).
+- Both players' paths lie inside their own halves, mostly in mid-court, which matches the footage.
+- These figures describe this clip only and were not compared against manual measurement.
+
 ## Hosted frontend
 
 `https://shuttlestance.netlify.app` serves the production build with the engine URL baked in and security headers present. The engine answers the browser's private-network preflight for allowed origins (`Access-Control-Allow-Private-Network: true`) and still returns 403 for disallowed origins. **The path from a public HTTPS page to the loopback engine has only been verified with scripted requests, not from a real browser session on the user's machine**; browser policies for local-network access differ by vendor and version.
@@ -76,4 +103,5 @@ Real clip (same 14.2 s, 1280×720, 30 fps footage as above, rally corrected to 2
 7. **GPU execution was not tested.** CPU execution passed. CUDA selection/fallback exists but requires validation on a CUDA-enabled machine.
 8. **Recovery granularity is limited.** Pose checkpoints are per rally; cancelling an in-progress rally can discard that rally's partial pose work while preserving earlier rallies. Interruption during initial full-video tracking restarts that tracking stage rather than resuming ByteTrack mid-stream. Exports reuse completed segments on retry but restart the in-progress segment.
 9. **Export accuracy depends on the mode.** Accurate mode re-encodes, so the output is not bit-identical to the source and the first exported frame is the frame at or after the requested start. Fast mode depends on the source's keyframe layout and can include footage before or after the rally; its end is measured, not requested. Neither mode edits the original. Only H.264/AAC sources and MP4 output were tested; other codecs fall back to the same settings and were not validated.
-10. **Scope.** No court calibration, shuttle/racket tracking, shot classification, tactical analysis, professional comparison, 3D reconstruction, AI coaching or cloud synchronisation is implemented in this milestone.
+10. **Movement statistics are approximations.** The player position is the bottom-centre of the tracking box, not the feet, so lunges, leans and jumps displace it by tens of centimetres. Speeds are polyline averages over 6 fps samples and underestimate brief bursts. The calibration assumes a fixed camera for the whole clip; a pan, tilt or zoom invalidates it. Steps, landings, footwork type and court coverage are not measured.
+11. **Scope.** No shuttle/racket tracking, shot classification, tactical analysis, professional comparison, 3D reconstruction, AI coaching or cloud synchronisation is implemented in this milestone.
