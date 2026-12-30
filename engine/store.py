@@ -52,9 +52,10 @@ CREATE TABLE IF NOT EXISTS rallies (
     pose_start_ts REAL NOT NULL,
     pose_end_ts REAL NOT NULL,
     confidence REAL NOT NULL,
-    boundary_confidence REAL NOT NULL,
+    boundary_confidence TEXT NOT NULL,
     evidence_json TEXT NOT NULL,
     pose_status TEXT NOT NULL,
+    shuttle_status TEXT NOT NULL DEFAULT 'pending',
     review_status TEXT NOT NULL DEFAULT 'candidate',
     original_start_ts REAL,
     original_end_ts REAL,
@@ -114,6 +115,8 @@ class Store:
             self.db.execute("ALTER TABLE rallies ADD COLUMN original_end_ts REAL")
         if "included" not in columns:
             self.db.execute("ALTER TABLE rallies ADD COLUMN included INTEGER NOT NULL DEFAULT 1")
+        if "shuttle_status" not in columns:
+            self.db.execute("ALTER TABLE rallies ADD COLUMN shuttle_status TEXT NOT NULL DEFAULT 'pending'")
         self.db.commit()
 
     def close(self) -> None:
@@ -163,8 +166,8 @@ class Store:
         self.db.executemany(
             """INSERT INTO rallies(id,job_id,rally_index,start_ts,end_ts,pose_start_ts,
                pose_end_ts,confidence,boundary_confidence,evidence_json,pose_status,
-               review_status,original_start_ts,original_end_ts,included)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               review_status,original_start_ts,original_end_ts,included,shuttle_status)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             [
                 (
                     r["id"], job_id, r["index"], r["start_ts"], r["end_ts"],
@@ -172,6 +175,7 @@ class Store:
                     r["boundary_confidence"], json.dumps(r["evidence"]), r["pose_status"],
                     r.get("review_status", "candidate"), r.get("original_start_ts"), r.get("original_end_ts"),
                     int(previous.get(r["id"], r.get("included", True))),
+                    r.get("shuttle_status", "pending"),
                 )
                 for r in rallies
             ],
