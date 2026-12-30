@@ -246,8 +246,8 @@ def create_app() -> FastAPI:
             existing = store.video(video_id)
             if not existing:
                 store.execute(
-                    """INSERT INTO videos(id,original_name,source_path,sha256,duration,width,height,codec,
-                       pixel_format,average_fps,r_frame_rate,rotation,frame_count,metadata_json,created_at)
+                    """INSERT INTO videos(id,original_name,source_path,sha256,duration,width,height,
+                       codec,pixel_format,average_fps,r_frame_rate,rotation,frame_count,metadata_json,created_at)
                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         video_id, Path(file.filename).name, metadata["source_path"], metadata["sha256"],
