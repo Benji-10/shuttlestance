@@ -112,6 +112,16 @@ export type ShuttleContact = {
   gap_s: number;
   outgoing_shape: ShuttleFlight["shape"];
 };
+export type ShuttleDetector = "motion" | "tracknetv3";
+export type ShuttlePosition = {
+  t: number;
+  /** Normalised image coordinates; null when the detector found no shuttle in that frame. */
+  x: number | null;
+  y: number | null;
+  /** Heat map peak (TrackNetV3) or detection strength (motion) for the frame. */
+  confidence: number;
+  visible: boolean;
+};
 export type ShuttleRally = {
   rally_id: string;
   index: number;
@@ -122,6 +132,11 @@ export type ShuttleRally = {
   discarded_near_body: number;
   interval?: [number, number];
   method: string | null;
+  detector?: ShuttleDetector | null;
+  /** Per-frame detector output inside the interval (TrackNetV3 only). */
+  positions?: ShuttlePosition[];
+  visible_frames?: number;
+  ensemble?: boolean;
 };
 export type ShuttleReport = { rallies: ShuttleRally[]; method: string };
 
@@ -199,6 +214,10 @@ export type ProcessConfig = {
   rally_min_duration: number;
   rally_merge_gap: number;
   device: string;
+  /** "motion" (default) or "tracknetv3", a learned detector whose weights are downloaded on first use. */
+  shuttle_detector?: ShuttleDetector;
+  /** TrackNetV3 only: average overlapping windows (about eight times slower). */
+  tracknet_ensemble?: boolean;
 };
 
 export const defaultConfig: ProcessConfig = {
@@ -212,6 +231,8 @@ export const defaultConfig: ProcessConfig = {
   rally_min_duration: 1.2,
   rally_merge_gap: 1,
   device: "auto",
+  shuttle_detector: "motion",
+  tracknet_ensemble: false,
 };
 
 export class PairingRequiredError extends Error {
@@ -351,8 +372,9 @@ export class EngineClient {
     return this.request<ShuttleReport>(`/api/jobs/${jobId}/shuttle`);
   }
 
-  trackShuttle(jobId: string) {
-    return this.request<{ job: Job }>(`/api/jobs/${jobId}/shuttle`, { method: "POST" });
+  trackShuttle(jobId: string, detector?: ShuttleDetector, ensemble?: boolean) {
+    const body = detector || ensemble !== undefined ? JSON.stringify({ detector, ensemble }) : undefined;
+    return this.request<{ job: Job }>(`/api/jobs/${jobId}/shuttle`, { method: "POST", body, headers: body ? { "Content-Type": "application/json" } : undefined });
   }
 
   cancel(id: string) {

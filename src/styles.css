@@ -185,6 +185,10 @@ button, a, input, select { outline-color: var(--lime); }
 .completed-settings p { color: #a3b2aa; font-size: 11px; margin: 9px 0; }
 .text-button { background: none; border: 0; color: var(--lime); padding: 0; font-size: 11px; }
 .settings-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.shuttle-detector { display: flex; flex-wrap: wrap; align-items: end; gap: 10px 12px; margin: 4px 0 10px; }
+.shuttle-detector label { display: flex; flex-direction: column; gap: 6px; font-size: 10px; color: #a4b3aa; flex: 1 1 240px; }
+.shuttle-detector select { width: 100%; background: #0c1514; border: 1px solid #34453f; color: #d5e0d8; border-radius: 4px; padding: 7px; font-size: 11px; }
+.shuttle-detector label.check-chip { flex: 1 1 100%; flex-direction: row; font-size: 11px; color: #b5c2bc; }
 .rally-editor { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 14px; }
 .rally-editor label { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: 10px; margin-top: 10px; }
 .rally-editor input { width: 100%; background: #0c1514; border: 1px solid #34453f; color: #d5e0d8; border-radius: 4px; padding: 8px; font-size: 12px; }
