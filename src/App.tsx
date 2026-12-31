@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { api, defaultConfig, PairingRequiredError, type CourtCalibration, type CourtReference, type ExportMode, type ExportQuality, type ExportRecord, type Job, type MovementReport, type PoseFrame, type ProcessConfig, type Rally, type Track, type VideoMetadata } from "./types";
+import { api, defaultConfig, PairingRequiredError, type CourtCalibration, type CourtReference, type ExportMode, type ExportQuality, type ExportRecord, type Job, type MovementReport, type PoseFrame, type ProcessConfig, type Rally, type ShuttleReport, type Track, type VideoMetadata } from "./types";
 import VideoStage from "./VideoStage";
 import CourtCalibrator, { SHORT_LABELS, type CalibrationPick } from "./CourtCalibrator";
 import MovementPanel from "./MovementPanel";
+import ShuttlePanel from "./ShuttlePanel";
 
 type View = "library" | "studio";
 type PairState = { needed: boolean; code: string; error: string; busy: boolean };
@@ -69,6 +70,7 @@ export default function App() {
   const [calibFrame, setCalibFrame] = useState(1);
   const [calibBusy, setCalibBusy] = useState(false);
   const [seekRequest, setSeekRequest] = useState<{ time: number; token: number } | null>(null);
+  const [shuttle, setShuttle] = useState<ShuttleReport | null>(null);
 
   const showError = (error: unknown) => {
     if (error instanceof PairingRequiredError) {
@@ -101,6 +103,19 @@ export default function App() {
     catch (error) { showError(error); }
   };
 
+  const loadShuttle = async (jobId: string) => {
+    try { setShuttle(await api.shuttle(jobId)); }
+    catch (error) { showError(error); }
+  };
+
+  const trackShuttle = async () => {
+    if (!job) return;
+    try {
+      setJob((await api.trackShuttle(job.id)).job);
+      setNotice("Tracking the shuttle at full frame rate. Existing pose and tracking results are reused.");
+    } catch (error) { showError(error); }
+  };
+
   const loadOutputs = async (jobId: string, withMovement = false) => {
     try {
       const [trackResult, summaryResult, exportResult] = await Promise.all([api.tracks(jobId), api.summary(jobId), api.exports(jobId)]);
@@ -109,6 +124,7 @@ export default function App() {
       setExports(exportResult.exports);
       setVisiblePlayers([...new Set(trackResult.tracks.map((track) => track.playerId))].sort((a, b) => a - b));
       if (withMovement) await loadMovement(jobId);
+      await loadShuttle(jobId);
     } catch (error) { showError(error); }
   };
 
@@ -129,6 +145,7 @@ export default function App() {
       setPoseCache({});
       setExports([]);
       setMovement(null);
+      setShuttle(null);
       setCalibrating(false);
       setActiveRally(null);
       setSelectedRally(0);
@@ -374,6 +391,8 @@ export default function App() {
       : 0;
     const exportActive = exports.some((item) => item.status === "queued" || item.status === "running");
     const calibrationMarkers = references.filter((reference) => calibPoints[reference.id]).map((reference) => ({ ...calibPoints[reference.id], label: SHORT_LABELS[reference.id] || reference.label }));
+    const shuttleIndex = activeRally ? activeRally.index : selectedRally;
+    const shuttleFlights = shuttle?.rallies.find((item) => item.index === shuttleIndex)?.flights || null;
     return <div className="app studio-app">
       <header className="topbar">
         <button className="brand" onClick={() => { setView("library"); refreshVideos(); }}><span className="brand-mark">S</span><span>ShuttleStance</span></button>
@@ -399,7 +418,7 @@ export default function App() {
         </div>}
         <div className="analysis-layout">
           <div className="stage-column">
-            <VideoStage video={video} job={job} rallies={rallies} tracks={tracks} poses={activePoses} visiblePlayers={visiblePlayers} onVisiblePlayers={setVisiblePlayers} onActiveRally={setActiveRally} onTime={() => undefined} previewRequest={previewRequest} seekRequest={seekRequest} courtLines={calibration?.overlay} markers={calibrating ? calibrationMarkers : undefined} pickMode={calibrating} onPick={pickCourtPoint} />
+            <VideoStage video={video} job={job} rallies={rallies} tracks={tracks} poses={activePoses} visiblePlayers={visiblePlayers} onVisiblePlayers={setVisiblePlayers} onActiveRally={setActiveRally} onTime={() => undefined} previewRequest={previewRequest} seekRequest={seekRequest} courtLines={calibration?.overlay} markers={calibrating ? calibrationMarkers : undefined} pickMode={calibrating} onPick={pickCourtPoint} shuttle={shuttleFlights} />
             {completed && (movement ? <MovementPanel report={movement} rallies={rallies} calibration={calibration} /> : <section className="panel movement-panel placeholder"><div className="eyebrow">MOVEMENT</div><p className="small muted">Distance, speed and court position need the court mapped to metres. Use <b>Court calibration</b> to mark the line intersections on a frame.</p></section>)}
           </div>
           <aside className="analysis-sidebar">
@@ -407,6 +426,7 @@ export default function App() {
               onStartEditing={startCalibrating} onCancel={() => setCalibrating(false)} onSave={saveCalibration} onRemove={removeCalibration}
               onSetActive={setActiveRef} onClearPoint={(ref) => { setCalibPoints((current) => { const updated = { ...current }; delete updated[ref]; return updated; }); setActiveRef(ref); }}
               onFrameTs={setCalibFrame} onShowFrame={() => setSeekRequest({ time: calibFrame, token: Date.now() })} />
+            {completed && <ShuttlePanel report={shuttle} rallies={rallies} activeIndex={shuttleIndex} jobActive={busy || ["running", "queued"].includes(job.status)} onSeek={(time) => setSeekRequest({ time, token: Date.now() })} onTrack={trackShuttle} />}
             <section className="panel">
               <div className="panel-title"><div><div className="eyebrow">RALLY CANDIDATES</div><h3>{rallies.length || "—"}</h3></div><span className="subtle-badge">Review required</span></div>
               <p className="small muted">Activity-based intervals, not shuttle/contact detection. Correct or confirm boundaries before relying on them.</p>
