@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api, keypointNames, skeletonEdges, type Job, type PoseFrame, type Rally, type Track, type VideoMetadata } from "./types";
+import { api, keypointNames, skeletonEdges, type Job, type PoseFrame, type Rally, type ShuttleFlight, type Track, type VideoMetadata } from "./types";
 
 const palette = ["#c9f75a", "#54c8ff", "#ff9e64", "#ff78c6", "#b5a2ff"];
 
@@ -24,6 +24,8 @@ type Props = {
   /** When true, canvas clicks report positions for court calibration instead of selecting joints. */
   pickMode?: boolean;
   onPick?: (x: number, y: number) => void;
+  /** Tracked shuttle flights of the interval being shown (normalised coordinates). */
+  shuttle?: ShuttleFlight[] | null;
 };
 
 function playerColor(id: number, ids: number[]) {
@@ -31,7 +33,7 @@ function playerColor(id: number, ids: number[]) {
   return palette[index >= 0 ? index % palette.length : id % palette.length];
 }
 
-export default function VideoStage({ video, job, rallies, tracks, poses, visiblePlayers, onVisiblePlayers, onActiveRally, onTime, previewRequest, seekRequest, courtLines, markers, pickMode, onPick }: Props) {
+export default function VideoStage({ video, job, rallies, tracks, poses, visiblePlayers, onVisiblePlayers, onActiveRally, onTime, previewRequest, seekRequest, courtLines, markers, pickMode, onPick, shuttle }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [time, setTime] = useState(0);
@@ -39,6 +41,7 @@ export default function VideoStage({ video, job, rallies, tracks, poses, visible
   const [showSkeleton, setShowSkeleton] = useState(true);
   const [showBoxes, setShowBoxes] = useState(true);
   const [showCourt, setShowCourt] = useState(true);
+  const [showShuttle, setShowShuttle] = useState(true);
   const [selectedPlayer, setSelectedPlayer] = useState<number | null>(null);
   const [selectedJoint, setSelectedJoint] = useState<number | null>(null);
   const [mediaError, setMediaError] = useState("");
@@ -161,6 +164,41 @@ export default function VideoStage({ video, job, rallies, tracks, poses, visible
             ctx.setLineDash([]);
             ctx.shadowBlur = 0;
           }
+          if (showShuttle && shuttle?.length) {
+            const timestampNow = timeRef.current;
+            for (const flight of shuttle) {
+              if (flight.points.length < 2) continue;
+              ctx.setLineDash([]);
+              ctx.shadowBlur = 0;
+              ctx.lineWidth = 1.2;
+              ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+              ctx.beginPath();
+              ctx.moveTo(flight.points[0][1] * rect.width, flight.points[0][2] * rect.height);
+              for (const [, px, py] of flight.points.slice(1)) ctx.lineTo(px * rect.width, py * rect.height);
+              ctx.stroke();
+              // The recent part of the flight is drawn brighter; the point nearest the current time gets a marker.
+              const recent = flight.points.filter(([t]) => t <= timestampNow + 0.017 && t >= timestampNow - 0.35);
+              if (recent.length >= 2) {
+                ctx.lineWidth = 2.5;
+                ctx.strokeStyle = "rgba(255, 255, 255, 0.95)";
+                ctx.beginPath();
+                ctx.moveTo(recent[0][1] * rect.width, recent[0][2] * rect.height);
+                for (const [, px, py] of recent.slice(1)) ctx.lineTo(px * rect.width, py * rect.height);
+                ctx.stroke();
+              }
+              const inFlight = timestampNow >= flight.start_ts - 0.017 && timestampNow <= flight.end_ts + 0.017;
+              if (inFlight && recent.length) {
+                const [, px, py] = recent[recent.length - 1];
+                ctx.beginPath();
+                ctx.arc(px * rect.width, py * rect.height, 6, 0, Math.PI * 2);
+                ctx.fillStyle = "#ffffff";
+                ctx.fill();
+                ctx.lineWidth = 2;
+                ctx.strokeStyle = "#0b1213";
+                ctx.stroke();
+              }
+            }
+          }
           if (showCourt) {
             for (const marker of markers || []) {
               ctx.beginPath();
@@ -186,7 +224,7 @@ export default function VideoStage({ video, job, rallies, tracks, poses, visible
     };
     animation = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(animation);
-  }, [tracks, poses, visiblePlayers, showSkeleton, showBoxes, showCourt, courtLines, markers, selectedPlayer, selectedJoint, config.pose_fps]);
+  }, [tracks, poses, visiblePlayers, showSkeleton, showBoxes, showCourt, showShuttle, courtLines, markers, shuttle, selectedPlayer, selectedJoint, config.pose_fps]);
 
   const rallyAt = (timestamp: number) => rallies.find((rally) => timestamp >= rally.pose_start_ts && timestamp <= rally.pose_end_ts) || null;
 
@@ -305,6 +343,7 @@ export default function VideoStage({ video, job, rallies, tracks, poses, visible
         <label className="check-chip"><input type="checkbox" checked={showSkeleton} onChange={(event) => setShowSkeleton(event.target.checked)} /> Skeleton</label>
         <label className="check-chip"><input type="checkbox" checked={showBoxes} onChange={(event) => setShowBoxes(event.target.checked)} /> Player boxes</label>
         {(courtLines || markers?.length) ? <label className="check-chip"><input type="checkbox" checked={showCourt} onChange={(event) => setShowCourt(event.target.checked)} /> Court</label> : null}
+        {shuttle?.length ? <label className="check-chip"><input type="checkbox" checked={showShuttle} onChange={(event) => setShowShuttle(event.target.checked)} /> Shuttle</label> : null}
         <span className="control-divider" />
         <span className="tiny-label">Show</span>
         {playerIds.map((id) => <label className="player-check" key={id} style={{ "--player": playerColor(id, playerIds) } as React.CSSProperties}><input type="checkbox" checked={visiblePlayers.includes(id)} onChange={(event) => onVisiblePlayers(event.target.checked ? [...visiblePlayers, id] : visiblePlayers.filter((value) => value !== id))} /><span>P{id}</span></label>)}
