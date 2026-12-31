@@ -32,7 +32,7 @@ Nano pose was retained for CPU practicality. On two difficult frames, nano infer
 
 ## Checks passed
 
-- `npm test`: **19 passed**. Tests cover conservative rally fallback, candidate generation, interpolation and missing joints, timestamp injection, identity-switch stabilisation, SQLite persistence/recovery, API authentication/origin pairing, manual rally correction, export cut accuracy, keyframe alignment, stream-copy A/V sync, export cancellation/failure recording, export API behaviour (selection, tickets, staleness, deletion), homography recovery on a synthetic oblique camera, rejection of invalid calibration input, movement distance/speed/zone statistics on a synthetic path and the calibration API lifecycle (save, read, delete, movement refusal before calibration), and a CORS preflight check for every HTTP method the frontend uses (GET, POST, PATCH, PUT, DELETE).
+- `npm test`: **23 passed**. Tests cover conservative rally fallback, candidate generation, interpolation and missing joints, timestamp injection, identity-switch stabilisation, SQLite persistence/recovery, API authentication/origin pairing, manual rally correction, export cut accuracy, keyframe alignment, stream-copy A/V sync, export cancellation/failure recording, export API behaviour (selection, tickets, staleness, deletion), homography recovery on a synthetic oblique camera, rejection of invalid calibration input, movement distance/speed/zone statistics on a synthetic path and the calibration API lifecycle (save, read, delete, movement refusal before calibration), and a CORS preflight check for every HTTP method the frontend uses (GET, POST, PATCH, PUT, DELETE). Shuttle tests cover a synthetic flight on a parabola, rejection of motion that stays next to a player, contact inference by position and by alternation, and the shuttle API (checkpoints, queueing).
 - `npm run build`: TypeScript and production Vite build passed.
 - Preview check: port 3000 returned HTTP 200 and `status: ready`.
 - At pose timestamp 3.166667 seconds, both skeletons aligned with the original frame at presentation timestamp 3.166667 seconds.
@@ -89,6 +89,22 @@ Movement from the existing 6 fps tracking (86 and 84 samples, 0.00–14.17 s), w
 - Both players' paths lie inside their own halves, mostly in mid-court, which matches the footage.
 - These figures describe this clip only and were not compared against manual measurement.
 
+## Shuttle tracking test
+
+Method: in every frame at the full frame rate, pixels that changed since the previous frame and are bright and unsaturated form a motion mask; every detected person box (all raw detections, 14 px margin) is removed; small compact blobs are linked into flights with a constant-velocity predictor. A flight needs at least 6 detections and must at some point move clear of the players, which discards racket and limb motion. No model is trained or downloaded for this stage.
+
+Synthetic check: a white 6 px blob moving on a parabola over a static green court is tracked as one flight of 40 of 41 frames (the first frame has no previous frame to compare with), with the apex located within 2 px and a smoothness residual under 2 px; the same blob moving only just outside a player box is discarded.
+
+Real clip (rally interval 1.50–14.20 s, 426 frames at 30 fps, 1280×720, fixed broadcast camera):
+
+- The pass took about 5 seconds on CPU. It produced 486 candidate blobs, kept **8 flights** and discarded 135 tracks shorter than 6 frames and 6 that never left a player's body.
+- The two clearest flights are high arcs: **5.97–7.17 s** (31 frames, 84% of frames, apex at the top of the frame) and **7.37–8.27 s** (23 frames). A 26-frame descending flight runs from 12.77 to 13.83 s; five shorter flights of 0.2–0.8 s complete the list.
+- **4 contact moments** were inferred: 5.83 s (player 2, near the player), 7.27 s (player 1, by alternation), 8.37 s (player 2, near the player) and 12.67 s (player 2, near the player). The 7.27 s contact was checked against the frames: the near player's racket reaches the top of its swing at 7.20 s and follows through at 7.27 s.
+- Drawn over the video, the tracked arc passes through the visible shuttle at its apex.
+- Flights cover 5.2 s of the 12.7 s interval (**41%**). Between 8.9 and 12.3 s no shuttle streak exists in any frame: the players exchange fast flat shots that cross the court between frames. This span is reported as untracked, not as play without shots.
+
+Limits: the stage assumes a fixed camera and a white shuttle. At 30 fps a smash can move several metres between frames and leave no trackable streak, so smashes and drives are largely invisible to it and the tracked flights are biased towards high, slow shots. Contacts are inferred between flights, not seen at the racket; the "by alternation" rule is only valid for singles. Flight shapes (high arc, descending, flat and fast) describe the tracked path, not stroke names. White racket or clothing motion close to a player can still produce short spurious flights.
+
 ## Hosted frontend
 
 `https://shuttlestance.netlify.app` serves the production build with the engine URL baked in and security headers present. The engine answers the browser's private-network preflight for allowed origins (`Access-Control-Allow-Private-Network: true`) and still returns 403 for disallowed origins. Preflight requests succeed for every method the frontend uses (GET, POST, PATCH, PUT and DELETE). **The path from a public HTTPS page to the loopback engine has only been verified with scripted requests, not from a real browser session on the user's machine**; browser policies for local-network access differ by vendor and version.
@@ -105,4 +121,4 @@ Movement from the existing 6 fps tracking (86 and 84 samples, 0.00–14.17 s), w
 8. **Recovery granularity is limited.** Pose checkpoints are per rally; cancelling an in-progress rally can discard that rally's partial pose work while preserving earlier rallies. Interruption during initial full-video tracking restarts that tracking stage rather than resuming ByteTrack mid-stream. Exports reuse completed segments on retry but restart the in-progress segment.
 9. **Export accuracy depends on the mode.** Accurate mode re-encodes, so the output is not bit-identical to the source and the first exported frame is the frame at or after the requested start. Fast mode depends on the source's keyframe layout and can include footage before or after the rally; its end is measured, not requested. Neither mode edits the original. Only H.264/AAC sources and MP4 output were tested; other codecs fall back to the same settings and were not validated.
 10. **Movement statistics are approximations.** The player position is the bottom-centre of the tracking box, not the feet, so lunges, leans and jumps displace it by tens of centimetres. Speeds are polyline averages over 6 fps samples and underestimate brief bursts. The calibration assumes a fixed camera for the whole clip; a pan, tilt or zoom invalidates it. Steps, landings, footwork type and court coverage are not measured.
-11. **Scope.** No shuttle/racket tracking, shot classification, tactical analysis, professional comparison, 3D reconstruction, AI coaching or cloud synchronisation is implemented in this milestone.
+11. **Scope.** Shuttle flights are tracked only where the shuttle leaves a visible streak (see the shuttle section); there is no racket tracking, stroke classification from pose, tactical analysis, professional comparison, 3D reconstruction, AI coaching or cloud synchronisation in this milestone.
