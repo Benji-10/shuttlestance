@@ -516,7 +516,7 @@ class Pipeline:
                 "pose_end_ts": min(duration, candidate["end_ts"] + float(config["post_rally_buffer"])),
                 "confidence": candidate["confidence"],
                 "boundary_confidence": candidate["boundary_confidence"],
-                "evidence": candidate["evidence"], "pose_status": "pending",
+                "evidence": candidate["evidence"], "pose_status": "pending", "shuttle_status": "pending",
             })
         self.store.set_rallies(job_id, rallies)
         return rallies
@@ -666,8 +666,12 @@ class Pipeline:
 
     def _shuttle(self, job_id: str, video, timestamps: np.ndarray, rallies: list[dict], job_dir: Path, config) -> None:
         """Track shuttle flights at full frame rate inside each buffered rally interval, one checkpoint per rally."""
-        pending = [r for r in rallies if r["shuttle_status"] == "pending"]
+        # Rallies created moments ago for a first-time job carry the same fields as saved rows.
+        pending = [r for r in rallies if r.get("shuttle_status", "pending") == "pending"]
         if not pending:
+            return
+        if config.get("shuttle_detector", "motion") == "tracknetv3":
+            self._shuttle_tracknet(job_id, video, timestamps, pending, job_dir, config)
             return
         self.store.update_job(job_id, stage="shuttle", progress=0.86, message="Tracking the shuttle at full frame rate")
         with np.load(job_dir / "lightweight.npz") as data:
@@ -693,7 +697,7 @@ class Pipeline:
             result = tracker.finish()
             report = shuttle_report(result["flights"], player_boxes, light_ts, frame_rate)
             report.update({
-                "rally_id": rally["id"], "index": rally["index"],
+                "rally_id": rally["id"], "index": rally["index"], "detector": "motion",
                 "discarded_short": result["discarded_short"], "discarded_near_body": result["discarded_near_body"],
                 "frame_rate": frame_rate, "interval": [rally["pose_start_ts"], rally["pose_end_ts"]],
             })
@@ -723,6 +727,98 @@ class Pipeline:
                 tracker.step(frame, float(timestamp))
             while current < len(pending):
                 finish_rally()
+        finally:
+            reader.release()
+
+    def _shuttle_tracknet(self, job_id: str, video, timestamps: np.ndarray, pending: list[dict], job_dir: Path, config) -> None:
+        """Track shuttle flights with the learned TrackNetV3 detector (``tracknet.py``), one checkpoint per rally.
+
+        Frames are read once in order and pushed through the detector eight at a time, so memory does not
+        grow with the length of a rally. Each rally is processed with a few frames of context on either
+        side; positions outside the rally interval are discarded.
+        """
+        from .tracknet import CONTEXT_FRAMES, TRACKNET_METHOD, TrackNetDetector, ensure_checkpoint, flights_from_positions, median_background
+
+        width, height = int(video["width"]), int(video["height"])
+        frame_rate = float(video["average_fps"]) or 30.0
+        ensemble = bool(config.get("tracknet_ensemble", False))
+        pending = sorted(pending, key=lambda item: item["pose_start_ts"])
+        self.store.update_job(job_id, stage="shuttle", progress=0.86,
+                              message="Loading the shuttle detector (its weights are downloaded on first use)")
+        checkpoint = ensure_checkpoint(self.data_root / "models")
+        try:
+            import torch
+        except ImportError as error:      # the weights are verified above; this is the other thing that can be missing
+            raise RuntimeError(
+                "PyTorch is required by the TrackNetV3 detector. Install the engine dependencies with "
+                "'pip install -r engine/requirements.txt' and run the shuttle pass again."
+            ) from error
+        requested = config.get("device", "auto")
+        device = "cuda:0" if torch.cuda.is_available() and requested in {"auto", "cuda", "gpu", "0"} else "cpu"
+        background_path = job_dir / "tracknet_background.npy"
+        if background_path.exists():
+            background = np.load(background_path)
+        else:
+            background = median_background(self.data_root / video["source_path"], len(timestamps))
+            temporary = job_dir / "tracknet_background.tmp.npy"
+            np.save(temporary, background)
+            temporary.replace(background_path)
+        detector = TrackNetDetector(checkpoint, background, device, ensemble)
+        with np.load(job_dir / "lightweight.npz") as data:
+            light_ts = data["timestamps"]
+            player_boxes = data["player_boxes"]
+
+        windows = []
+        for rally in pending:
+            first = int(np.searchsorted(timestamps, rally["pose_start_ts"] - 1e-6, side="left"))
+            last = int(np.searchsorted(timestamps, rally["pose_end_ts"] + 1e-6, side="right"))
+            windows.append((max(0, first - CONTEXT_FRAMES), min(len(timestamps), last + CONTEXT_FRAMES), rally))
+        total_duration = sum(r["pose_end_ts"] - r["pose_start_ts"] for _, _, r in windows) or 1.0
+        done_duration = 0.0
+        current = 0
+        records: list[dict] = []
+
+        def finish_rally() -> None:
+            nonlocal done_duration, records
+            window = windows[current]
+            rally = window[2]
+            start, end = float(rally["pose_start_ts"]), float(rally["pose_end_ts"])
+            positions = sorted((p for p in records + detector.flush() if start - 1e-6 <= p["t"] <= end + 1e-6),
+                               key=lambda p: p["t"])            # in time order even when frames were dropped
+            result = flights_from_positions(positions, frame_rate, width, height)
+            report = shuttle_report(result["flights"], player_boxes, light_ts, frame_rate)
+            report.update({
+                "rally_id": rally["id"], "index": rally["index"], "detector": "tracknetv3",
+                "method": TRACKNET_METHOD, "ensemble": ensemble, "device": device,
+                "discarded_short": result["dropped_short"], "discarded_near_body": 0,
+                "visible_frames": result["visible_frames"],
+                "frame_rate": frame_rate, "interval": [start, end], "positions": positions,
+            })
+            _atomic_json(job_dir / f"shuttle_{rally['id']}.json", report)
+            self.store.execute("UPDATE rallies SET shuttle_status='completed' WHERE id=?", (rally["id"],))
+            done_duration += end - start
+            self.store.update_job(
+                job_id, stage="shuttle", progress=min(0.96, 0.86 + 0.10 * done_duration / total_duration),
+                message=f"Shuttle checkpoint saved — candidate {rally['index'] + 1}/{len(pending)} "
+                        f"({len(report['flights'])} flights, {len(report['contacts'])} contacts)",
+            )
+            detector.reset()
+            records = []
+
+        reader = VideoReader(self.data_root / video["source_path"], timestamps)
+        try:
+            for index, timestamp, frame in reader.read():
+                self._check_cancel(job_id)
+                while current < len(windows) and index >= windows[current][1]:
+                    finish_rally()
+                    current += 1
+                if current >= len(windows):
+                    break
+                if windows[current][0] <= index:
+                    records.extend(detector.push(frame, float(timestamp)))
+            while current < len(windows):
+                finish_rally()
+                current += 1
         finally:
             reader.release()
 
