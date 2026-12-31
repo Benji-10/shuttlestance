@@ -99,11 +99,33 @@ Real clip (rally interval 1.50–14.20 s, 426 frames at 30 fps, 1280×720, fixed
 
 - The pass took about 5 seconds on CPU. It produced 486 candidate blobs, kept **8 flights** and discarded 135 tracks shorter than 6 frames and 6 that never left a player's body.
 - The two clearest flights are high arcs: **5.97–7.17 s** (31 frames, 84% of frames, apex at the top of the frame) and **7.37–8.27 s** (23 frames). A 26-frame descending flight runs from 12.77 to 13.83 s; five shorter flights of 0.2–0.8 s complete the list.
-- **4 contact moments** were inferred: 5.83 s (player 2, near the player), 7.27 s (player 1, by alternation), 8.37 s (player 2, near the player) and 12.67 s (player 2, near the player). The 7.27 s contact was checked against the frames: the near player's racket reaches the top of its swing at 7.20 s and follows through at 7.27 s.
+- **4 contact moments** were inferred: 5.83 s (player 2, near the player), 7.27 s (player 1, by alternation), 8.37 s (player 2, by alternation) and 12.67 s (player 2, near the player; the gap before it is longer than the 0.7 s contact window, so a new chain starts). The 7.27 s contact was checked against the frames: the near player's racket reaches the top of its swing at 7.20 s and follows through at 7.27 s.
 - Drawn over the video, the tracked arc passes through the visible shuttle at its apex.
-- Flights cover 5.2 s of the 12.7 s interval (**41%**). Between 8.9 and 12.3 s no shuttle streak exists in any frame: the players exchange fast flat shots that cross the court between frames. This span is reported as untracked, not as play without shots.
+- Flights cover 5.2 s of the 12.7 s interval (**41%**). A later frame-by-frame check against a learned reference trajectory (see `download/shuttle-and-3d-pose-diagnostic.md`) showed that the untracked spans are mostly not fast shots. Between 8.9 and 12.3 s the clip contains net shots and a high lift, and the shuttle is visible and moving slowly in most frames. It is lost because motion blur and low contrast defeat the brightness thresholds in about a quarter of these frames, because a player box removes it in about another fifth, and because the remaining detections break into fragments shorter than the six frames the stage requires.
 
-Limits: the stage assumes a fixed camera and a white shuttle. At 30 fps a smash can move several metres between frames and leave no trackable streak, so smashes and drives are largely invisible to it and the tracked flights are biased towards high, slow shots. Contacts are inferred between flights, not seen at the racket; the "by alternation" rule is only valid for singles. Flight shapes (high arc, descending, flat and fast) describe the tracked path, not stroke names. White racket or clothing motion close to a player can still produce short spurious flights.
+Limits: the stage assumes a fixed camera and a white shuttle. At 30 fps a fast drive or smash is smeared into a faint streak 20–40 px long whose colour mixes with the background, so the brightness thresholds miss many such frames. This clip contains no smash, so smash behaviour has not been measured on it. Contacts are inferred between flights, not seen at the racket; the "by alternation" rule is only valid for singles. Flight shapes (high arc, descending, flat and fast) describe the tracked path, not stroke names. White racket or clothing motion close to a player can still produce short spurious flights.
+
+### Optional learned detector (TrackNetV3)
+
+Method: the published TrackNetV3 network and checkpoint (11,341,000 parameters) are re-implemented in `engine/tracknet.py`; the checkpoint loads strictly (state-dict keys and parameter count are checked by a unit test). Eight consecutive frames, resized to 512×288, plus a median background image form the input; the output is one heat map per frame and the shuttle position is the centre of the region above 0.5. The detector is streamed eight frames at a time so memory does not grow with rally length, and it is selected per run (`shuttle_detector: "tracknetv3"` in the run settings or the shuttle panel). It is not the default: the motion detector remains the default and the existing results are unchanged.
+
+Equivalence with the official implementation: on the test clip the non-overlapping mode finds the shuttle in 389 of 426 frames, with positions within a median of 0.7 px (maximum 4.3 px) of the official `predict.py` runner's output. The sliding-window ensemble agrees with the official runner's stride-1 output within a median of 0.5 px on 96 common frames of a 100-frame section; the four remaining frames had a peak above 0.5 in some window but a blended heat map below 0.5, so they are reported as not visible.
+
+Real clip (same interval, 2 CPU cores, no GPU):
+
+| | Motion detector | TrackNetV3 |
+|---|---|---|
+| Run time | about 5 s | 65 s (0.13 s per frame); ensemble 1.05 s per frame |
+| Flights | 8 | 16 (2 tracks shorter than 3 frames discarded) |
+| Candidate contacts | 4 | 15 |
+| Interval covered by flights | 5.2 s of 14.0 s (37%) | 12.3 s of 14.0 s (88%) |
+| Frames with a detection | not recorded | 383 of 420 (91%) |
+
+Checks against the frames: the detector's position lies on the visible shuttle in spot checks at 4.2, 4.9, 5.7 and 7.2 s, including two moments where the motion detector reports nothing. Contacts at 4.22 s (far player, net shot), 4.88 s (near player lifting at the net while the far player stands directly behind), 5.68 s (far player at the back) and 7.18 s (near player) agree with the frames.
+
+Contact attribution changed for both detectors as a result: the body boxes could not separate the two players at the net (the racket is outside the box and one player overlapped the other, so "nearest box" picked the far player at 4.88 s and 7.18 s). The first contact of a chain is still attributed to the nearest box; every later contact is attributed to the other player, as singles require, and each contact records which rule was used.
+
+Limits: between 9.1 and 9.6 s the detector follows a faint object along the net tape at 0.6–0.88 confidence that ends at the far player's racket head; whether this is the shuttle or the racket could not be settled from the frames. If it is the racket, the contact at 9.52 s is spurious and the players attributed after it are swapped. The test clip has no smash, so smash behaviour is still unmeasured. A moving camera invalidates the median background image. These figures describe one clip and were not compared against a manually labelled trajectory.
 
 ## Hosted frontend
 
