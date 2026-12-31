@@ -63,6 +63,25 @@ def test_motion_that_stays_next_to_a_player_is_not_a_flight():
     assert result["flights"] == [] and result["discarded_near_body"] >= 1
 
 
+def test_contacts_alternate_after_the_first_contact_of_a_chain():
+    """Body boxes cannot separate two players who overlap at the net, so singles alternation takes over."""
+    from engine.shuttle import contact_events
+    boxes = person_boxes(np.arange(0, 5.0, 1 / 6), [0.35, 0.5, 0.55, 0.9], 1)      # near player, reaching up to the net
+    boxes = np.vstack([boxes, person_boxes(np.arange(0, 5.0, 1 / 6), [0.36, 0.25, 0.85, 0.52], 2)])  # far player behind
+    flights = [
+        {"start_ts": 0.2, "end_ts": 1.0, "start": [0.1, 0.1], "end": [0.80, 0.40], "apex": [0.45, 0.05], "duration_s": 0.8},
+        {"start_ts": 1.03, "end_ts": 1.6, "start": [0.79, 0.41], "end": [0.45, 0.49], "apex": [0.6, 0.3], "duration_s": 0.57},
+        {"start_ts": 1.63, "end_ts": 2.2, "start": [0.46, 0.50], "end": [0.90, 0.60], "apex": [0.7, 0.2], "duration_s": 0.57},
+        {"start_ts": 3.5, "end_ts": 4.0, "start": [0.88, 0.59], "end": [0.50, 0.75], "apex": [0.88, 0.59], "duration_s": 0.5},
+        {"start_ts": 4.03, "end_ts": 4.6, "start": [0.52, 0.74], "end": [0.1, 0.2], "apex": [0.3, 0.1], "duration_s": 0.57},
+    ]
+    # The far player's box is nearer to the second contact too; alternation still gives it to the near player.
+    # The 1.3 s gap before the fourth flight breaks the chain: no contact is inferred for it, and the
+    # contact after it is seeded by position again.
+    events = contact_events(flights, boxes, boxes[:, 0])
+    assert [(event["player_id"], event["basis"]) for event in events] == [(2, "position"), (1, "alternation"), (1, "position")]
+
+
 def test_contacts_by_position_and_alternation():
     from engine.shuttle import contact_events
     boxes = person_boxes(np.arange(0, 3.0, 1 / 6), [0.35, 0.5, 0.5, 0.9], 1)
@@ -126,4 +145,49 @@ def test_shuttle_api_reports_checkpoints_and_queues_tracking(tmp_path: Path):
     assert client.post("/api/jobs/j1/shuttle", headers=headers).status_code == 409   # already queued
     store = Store(tmp_path)
     assert [rally["shuttle_status"] for rally in store.rallies("j1")] == ["pending", "pending"]
+    store.close()
+
+
+def test_first_time_job_runs_the_shuttle_pass_on_freshly_created_rallies(tmp_path: Path):
+    """A new video's rallies exist only in memory when the shuttle pass first runs (no saved rows yet)."""
+    from engine import DEFAULT_CONFIG
+    from engine.pipeline import Pipeline
+    from engine.store import Store
+    store = Store(tmp_path)
+    store.execute(
+        """INSERT INTO videos(id,original_name,source_path,sha256,duration,width,height,codec,
+           pixel_format,average_fps,r_frame_rate,metadata_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        ("v1", "clip.mp4", "videos/v1/original.mp4", "abc", 0.67, 320, 180, "h264", "yuv420p", 30, "30/1", "{}", 1),
+    )
+    store.execute(
+        """INSERT INTO jobs(id,video_id,status,stage,progress,message,config_json,created_at,updated_at)
+           VALUES('j1','v1','running','pose',0.85,'pose','{}',1,1)"""
+    )
+    (tmp_path / "videos" / "v1").mkdir(parents=True)
+    timestamps = np.arange(20) / 30
+    writer = cv2.VideoWriter(str(tmp_path / "videos" / "v1" / "original.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (320, 180))
+    for index in range(20):
+        frame = np.zeros((180, 320, 3), np.uint8)
+        frame[:] = (70, 120, 70)
+        cv2.circle(frame, (40 + 12 * index, 50), 3, (255, 255, 255), -1)
+        writer.write(frame)
+    writer.release()
+    job_dir = tmp_path / "jobs" / "j1"
+    job_dir.mkdir(parents=True)
+    light_times = np.arange(0, 0.67, 1 / 6)
+    np.savez_compressed(
+        job_dir / "lightweight.npz", boxes=np.zeros((0, 7)), player_boxes=np.zeros((0, 7)), timestamps=light_times,
+        motion=np.zeros(len(light_times)), player_speed=np.zeros(len(light_times)),
+    )
+    pipeline = object.__new__(Pipeline)
+    pipeline.store = store
+    pipeline.data_root = tmp_path
+    pipeline.cancel_events = {}
+    rallies = pipeline._make_rallies("j1", job_dir / "lightweight.npz", timestamps, DEFAULT_CONFIG)
+    assert rallies and all(rally["shuttle_status"] == "pending" for rally in rallies)
+    pipeline._shuttle("j1", {"id": "v1", "width": 320, "height": 180, "average_fps": 30.0, "source_path": "videos/v1/original.mp4"},
+                      timestamps, rallies, job_dir, DEFAULT_CONFIG)
+    report = json.loads((job_dir / f"shuttle_{rallies[0]['id']}.json").read_text())
+    assert len(report["flights"]) == 1 and report["index"] == 0
+    assert [rally["shuttle_status"] for rally in store.rallies("j1")] == ["completed"]
     store.close()
