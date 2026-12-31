@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, defaultConfig, PairingRequiredError, type CourtCalibration, type CourtReference, type ExportMode, type ExportQuality, type ExportRecord, type Job, type MovementReport, type PoseFrame, type ProcessConfig, type Rally, type ShuttleReport, type Track, type VideoMetadata } from "./types";
+import { api, defaultConfig, PairingRequiredError, type CourtCalibration, type CourtReference, type ExportMode, type ExportQuality, type ExportRecord, type Job, type MovementReport, type PoseFrame, type ProcessConfig, type Rally, type ShuttleDetector, type ShuttleReport, type Track, type VideoMetadata } from "./types";
 import VideoStage from "./VideoStage";
 import CourtCalibrator, { SHORT_LABELS, type CalibrationPick } from "./CourtCalibrator";
 import MovementPanel from "./MovementPanel";
@@ -31,6 +31,8 @@ function ConfigFields({ config, onChange, poseOnly = false }: { config: ProcessC
     {!poseOnly && number("person_confidence", "Person detection threshold", 0.05, 0.05, 0.9)}
     {number("keypoint_confidence", "Joint confidence threshold", 0.05, 0.05, 0.9)}
     <label><span>Processing device</span><select value={config.device} onChange={(event) => onChange({ ...config, device: event.target.value })}><option value="auto">Automatic (GPU if available)</option><option value="cpu">CPU</option><option value="cuda">CUDA GPU</option></select></label>
+    {!poseOnly && <label><span>Shuttle detector (new analyses)</span><select value={config.shuttle_detector || "motion"} onChange={(event) => onChange({ ...config, shuttle_detector: event.target.value as ShuttleDetector })}><option value="motion">Motion (default)</option><option value="tracknetv3">TrackNetV3 (learned; slower; downloads weights on first use)</option></select></label>}
+    {!poseOnly && (config.shuttle_detector || "motion") === "tracknetv3" && <label><span>TrackNetV3 sliding-window ensemble</span><select value={config.tracknet_ensemble ? "yes" : "no"} onChange={(event) => onChange({ ...config, tracknet_ensemble: event.target.value === "yes" })}><option value="no">Off (about eight times faster)</option><option value="yes">On</option></select></label>}
   </div>;
 }
 
@@ -108,11 +110,13 @@ export default function App() {
     catch (error) { showError(error); }
   };
 
-  const trackShuttle = async () => {
+  const trackShuttle = async (detector: ShuttleDetector, ensemble: boolean) => {
     if (!job) return;
     try {
-      setJob((await api.trackShuttle(job.id)).job);
-      setNotice("Tracking the shuttle at full frame rate. Existing pose and tracking results are reused.");
+      setJob((await api.trackShuttle(job.id, detector, ensemble)).job);
+      setNotice(detector === "tracknetv3"
+        ? `Tracking the shuttle with TrackNetV3${ensemble ? " (sliding-window ensemble)" : ""}. The first run downloads its weights (136 MB); existing pose and tracking results are reused.`
+        : "Tracking the shuttle at full frame rate with the motion detector. Existing pose and tracking results are reused.");
     } catch (error) { showError(error); }
   };
 
