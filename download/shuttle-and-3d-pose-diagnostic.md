@@ -171,7 +171,7 @@ Do not build full 3D scene reconstruction. Add a lifting stage that turns the ex
 Measured on the 2-core, 8 GB, no-GPU machine used for this diagnostic:
 
 | Component | Requirement |
-| --- | --- | --- |
+| --- | --- |
 | Current pipeline (tracking, pose, motion-based shuttle) | Runs on CPU; a fresh job on the 14 s clip took 31 seconds on this machine |
 | TrackNetV3, non-overlapping windows | 0.14 s per frame on 2 CPU cores (about 7 frames per second of footage) |
 | TrackNetV3, full sliding-window ensemble | 1.15 s per frame on 2 CPU cores; the authors report 25 frames per second on an unstated GPU |
