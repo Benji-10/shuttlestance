@@ -42,6 +42,14 @@ class ProcessConfig(BaseModel):
     device: str = Field(default="auto", pattern="^(auto|cpu|cuda|gpu|0)$")
     expected_players: int = Field(default=2, ge=1, le=4)
     shuttle_tracking: bool = True
+    shuttle_detector: str = Field(default="motion", pattern="^(motion|tracknetv3)$")
+    tracknet_ensemble: bool = False
+
+
+class ShuttleRequest(BaseModel):
+    """Optional detector choice for a shuttle tracking run; omitted fields keep the job's settings."""
+    detector: str | None = Field(default=None, pattern="^(motion|tracknetv3)$")
+    ensemble: bool | None = None
 
 
 class PairRequest(BaseModel):
@@ -554,6 +562,8 @@ def create_app() -> FastAPI:
             else:
                 report = {"rally_id": rally["id"], "index": rally["index"], "flights": [], "contacts": [],
                           "discarded_short": 0, "discarded_near_body": 0, "method": None}
+            report.setdefault("detector", "motion")      # reports saved before the detector choice exist used the motion detector
+            report.setdefault("positions", [])
             report["status"] = rally["shuttle_status"]
             rallies.append(report)
         return {"rallies": rallies, "method": SHUTTLE_METHOD}
@@ -567,13 +577,20 @@ def create_app() -> FastAPI:
         return public_shuttle(job_id)
 
     @app.post("/api/jobs/{job_id}/shuttle", status_code=202)
-    def track_shuttle(job_id: str, authorization: str | None = Header(default=None)):
+    def track_shuttle(job_id: str, request: ShuttleRequest | None = None, authorization: str | None = Header(default=None)):
         authenticate(authorization)
         job = require_job(job_id)
         if job["status"] in {"running", "queued"}:
             raise HTTPException(status_code=409, detail="Wait for the active job before tracking the shuttle")
         if not (data_root / "jobs" / job_id / "lightweight.npz").exists():
             raise HTTPException(status_code=409, detail="Tracking checkpoints are unavailable for this job")
+        if request and (request.detector is not None or request.ensemble is not None):
+            config = json.loads(job["config_json"])
+            if request.detector is not None:
+                config["shuttle_detector"] = request.detector
+            if request.ensemble is not None:
+                config["tracknet_ensemble"] = request.ensemble
+            store.update_job(job_id, config_json=json.dumps(config))
         store.execute("UPDATE rallies SET shuttle_status='pending' WHERE job_id=?", (job_id,))
         store.update_job(job_id, status="queued", stage="shuttle", error=None, message="Queued: tracking the shuttle",
                          completed_at=None)
